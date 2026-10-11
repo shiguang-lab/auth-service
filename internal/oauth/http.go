@@ -181,6 +181,7 @@ func (h *Handler) WebSession(response http.ResponseWriter, request *http.Request
 
 // Authorize handles GET /oauth/authorize.
 func (h *Handler) Authorize(response http.ResponseWriter, request *http.Request) {
+	setNoStore(response)
 	query := request.URL.Query()
 	outcome, err := h.service.Authorize(request.Context(), AuthorizeRequest{
 		ResponseType:        query.Get("response_type"),
@@ -193,21 +194,26 @@ func (h *Handler) Authorize(response http.ResponseWriter, request *http.Request)
 		Cookie:              request.Header.Get("Cookie"),
 	})
 	if err != nil {
-		h.respondAuthorizeFailure(response, err, query.Get("client_id"))
+		h.respondAuthorizeFailure(response, request, err, query.Get("client_id"))
 		return
 	}
 	if outcome.Redirect != "" {
-		http.Redirect(response, request, outcome.Redirect, http.StatusFound)
+		h.authorizeRedirect(response, request, outcome.Redirect)
 		return
 	}
 	location := h.service.Issuer() + "/auth/apps/" + url.PathEscape(query.Get("client_id")) + "/authorize?" + url.Values{"request": {outcome.Consent.PendingID}}.Encode()
-	http.Redirect(response, request, location, http.StatusFound)
+	h.authorizeRedirect(response, request, location)
 }
 
 // ConsentSubmit handles POST /oauth/authorize, the consent form submission.
 func (h *Handler) ConsentSubmit(response http.ResponseWriter, request *http.Request) {
+	setNoStore(response)
+	if strings.Contains(request.Header.Get("Accept"), "application/json") && request.Header.Get("Origin") != h.service.Issuer() {
+		h.authorizeError(response, request, http.StatusForbidden, "请求来源无效。")
+		return
+	}
 	if err := request.ParseForm(); err != nil {
-		h.renderError(response, http.StatusBadRequest, "请求格式不正确。")
+		h.authorizeError(response, request, http.StatusBadRequest, "请求格式不正确。")
 		return
 	}
 	location, err := h.service.Consent(
@@ -218,14 +224,32 @@ func (h *Handler) ConsentSubmit(response http.ResponseWriter, request *http.Requ
 	)
 	if err != nil {
 		if errors.Is(err, ErrNoSession) || errors.Is(err, ErrPendingNotFound) {
-			h.renderError(response, http.StatusBadRequest, "授权请求已失效或登录状态已变更，请重新发起授权。")
+			h.authorizeError(response, request, http.StatusBadRequest, "授权请求已失效或登录状态已变更，请重新发起授权。")
 			return
 		}
 		h.logger.Error("oauth consent failed", "error", err)
-		h.renderError(response, http.StatusInternalServerError, "服务暂时不可用，请稍后重试。")
+		h.authorizeError(response, request, http.StatusInternalServerError, "服务暂时不可用，请稍后重试。")
+		return
+	}
+	h.authorizeRedirect(response, request, location)
+}
+
+// Website consumes the redirect as data so its pages share one document.
+// Browser OAuth requests still follow the standard HTTP redirect response.
+func (h *Handler) authorizeRedirect(response http.ResponseWriter, request *http.Request, location string) {
+	if strings.Contains(request.Header.Get("Accept"), "application/json") {
+		writeJSON(response, http.StatusOK, map[string]string{"redirect": location})
 		return
 	}
 	http.Redirect(response, request, location, http.StatusFound)
+}
+
+func (h *Handler) authorizeError(response http.ResponseWriter, request *http.Request, status int, message string) {
+	if strings.Contains(request.Header.Get("Accept"), "application/json") {
+		writeJSON(response, status, map[string]string{"error": message})
+		return
+	}
+	h.renderError(response, status, message)
 }
 
 // Token handles POST /oauth/token for the authorization_code and refresh_token
@@ -298,16 +322,16 @@ func (h *Handler) Revoke(response http.ResponseWriter, request *http.Request) {
 	response.WriteHeader(http.StatusOK)
 }
 
-func (h *Handler) respondAuthorizeFailure(response http.ResponseWriter, err error, clientID string) {
+func (h *Handler) respondAuthorizeFailure(response http.ResponseWriter, request *http.Request, err error, clientID string) {
 	switch {
 	case errors.Is(err, ErrMissingScope):
 		policy, _ := h.service.Registry().Client(clientID)
-		h.renderError(response, http.StatusForbidden, "当前账号没有访问"+policy.Name+"的权限，请联系管理员开通。")
+		h.authorizeError(response, request, http.StatusForbidden, "当前账号没有访问"+policy.Name+"的权限，请联系管理员开通。")
 	case errors.Is(err, ErrNoSession):
-		h.renderError(response, http.StatusUnauthorized, "登录状态已失效，请重新登录后重试。")
+		h.authorizeError(response, request, http.StatusUnauthorized, "登录状态已失效，请重新登录后重试。")
 	default:
 		h.logger.Warn("oauth authorize rejected", "error", err)
-		h.renderError(response, http.StatusBadRequest, "授权请求参数不合法或不被支持。")
+		h.authorizeError(response, request, http.StatusBadRequest, "授权请求参数不合法或不被支持。")
 	}
 }
 

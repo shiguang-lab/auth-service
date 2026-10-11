@@ -147,6 +147,13 @@ under `/assets/`, and an `appCallbackUrl` such as
 `plasmic-desktop://oauth/callback`. Website owns both the consent and callback
 pages and reads each App's metadata from this registry. Authorization creates a
 single-use, session-bound pending request; consent submits to Auth Service.
+Website sends `Accept: application/json` to `GET` and `POST /oauth/authorize`
+and receives `{ "redirect": "..." }` instead of following an HTTP redirect.
+Errors use `{ "error": "..." }` with the corresponding failure status; all
+responses are `no-store`. JSON consent submissions require the issuer's Origin
+and the same session-bound, single-use consent request. Standard browser OAuth
+requests continue to receive HTTP redirects. Website uses the returned URL for
+client routing within its origin and browser navigation for external callbacks.
 The public callback automatically requests opening the registered App with only
 the authorization code and state. The App verifies state and exchanges the code
 with its in-memory PKCE verifier. Tokens and session tickets stay outside the

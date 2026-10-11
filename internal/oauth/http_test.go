@@ -319,6 +319,123 @@ func TestConsentSubmitRejectsStaleForm(t *testing.T) {
 	}
 }
 
+func TestWebsiteAuthorizeReturnsJSONWithoutNavigating(t *testing.T) {
+	for _, authenticated := range []bool{false, true} {
+		handler, h := newTestHandler(t)
+		h.seedSession(t, "sess-1", testSubject, []string{testEntitle})
+		_, challenge := pkcePair(t)
+		query := url.Values{"response_type": {"code"}, "client_id": {testClientID}, "redirect_uri": {testRedirect}, "scope": {ScopeDocumentsRead}, "state": {testState}, "code_challenge": {challenge}, "code_challenge_method": {"S256"}}
+		request := httptest.NewRequest(http.MethodGet, "/oauth/authorize?"+query.Encode(), nil)
+		request.Header.Set("Accept", "application/json")
+		if authenticated {
+			request.Header.Set("Cookie", cookieFor("sess-1"))
+		}
+		response := httptest.NewRecorder()
+		handler.Authorize(response, request)
+		if response.Code != http.StatusOK || response.Header().Get("Location") != "" || response.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("unexpected website response: status=%d headers=%v body=%s", response.Code, response.Header(), response.Body.String())
+		}
+		var body struct{ Redirect string }
+		if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		location, err := url.Parse(body.Redirect)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if authenticated {
+			if location.Path != "/auth/apps/"+testClientID+"/authorize" || location.Query().Get("request") == "" {
+				t.Fatalf("missing consent route: %s", body.Redirect)
+			}
+		} else if location.Path != "/login" || location.Query().Get("return_to") != "/oauth/authorize?"+query.Encode() {
+			t.Fatalf("login must preserve the authorization request: %s", body.Redirect)
+		}
+	}
+
+	handler, _ := newTestHandler(t)
+	request := httptest.NewRequest(http.MethodGet, "/oauth/authorize?client_id="+testClientID+"&redirect_uri=https://evil.example", nil)
+	request.Header.Set("Accept", "application/json")
+	response := httptest.NewRecorder()
+	handler.Authorize(response, request)
+	if response.Code != http.StatusBadRequest || !strings.Contains(response.Header().Get("Content-Type"), "application/json") || strings.Contains(response.Body.String(), "evil.example") {
+		t.Fatalf("invalid request must fail as JSON without echoing an untrusted URL: %s", response.Body.String())
+	}
+}
+
+func TestWebsiteConsentPreservesSessionBindingPKCEAndSingleUse(t *testing.T) {
+	for _, decision := range []string{"allow", "deny"} {
+		t.Run(decision, func(t *testing.T) {
+			handler, h := newTestHandler(t)
+			h.seedSession(t, "sess-1", testSubject, []string{testEntitle})
+			verifier, challenge := pkcePair(t)
+			outcome, err := h.service.Authorize(t.Context(), defaultAuthorizeRequest(challenge))
+			if err != nil {
+				t.Fatal(err)
+			}
+			form := url.Values{"consent_id": {outcome.Consent.PendingID}, "decision": {decision}}
+			submit := func(origin, cookie string) *httptest.ResponseRecorder {
+				request := httptest.NewRequest(http.MethodPost, "/oauth/authorize", strings.NewReader(form.Encode()))
+				request.Header.Set("Accept", "application/json")
+				request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+				request.Header.Set("Origin", origin)
+				request.Header.Set("Cookie", cookie)
+				response := httptest.NewRecorder()
+				handler.ConsentSubmit(response, request)
+				return response
+			}
+			if response := submit("https://evil.example", cookieFor("sess-1")); response.Code != http.StatusForbidden {
+				t.Fatalf("cross-site submission status=%d", response.Code)
+			}
+			if response := submit(h.service.Issuer(), ""); response.Code != http.StatusBadRequest {
+				t.Fatalf("anonymous submission status=%d", response.Code)
+			}
+			h.seedSession(t, "sess-other", "other-subject", []string{testEntitle})
+			if response := submit(h.service.Issuer(), cookieFor("sess-other")); response.Code != http.StatusBadRequest {
+				t.Fatalf("another user's submission status=%d", response.Code)
+			}
+			response := submit(h.service.Issuer(), cookieFor("sess-1"))
+			if response.Code != http.StatusOK || response.Header().Get("Location") != "" || response.Header().Get("Cache-Control") != "no-store" {
+				t.Fatalf("valid consent failed: status=%d body=%s", response.Code, response.Body.String())
+			}
+			var body struct{ Redirect string }
+			if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
+				t.Fatal(err)
+			}
+			location, err := url.Parse(body.Redirect)
+			if err != nil || location.Query().Get("state") != testState {
+				t.Fatalf("callback lost state: %s", body.Redirect)
+			}
+			if response := submit(h.service.Issuer(), cookieFor("sess-1")); response.Code != http.StatusBadRequest || !strings.Contains(response.Header().Get("Content-Type"), "application/json") {
+				t.Fatal("consent must be single-use and report expiration as JSON")
+			}
+			if decision == "deny" {
+				if location.Query().Get("code") != "" || location.Query().Get("error") != "access_denied" {
+					t.Fatalf("denial must not issue a code: %s", body.Redirect)
+				}
+				return
+			}
+			code := location.Query().Get("code")
+			if _, err := h.service.ExchangeCode(t.Context(), code, testClientID, testRedirect, verifier); err != nil {
+				t.Fatalf("valid PKCE exchange failed: %v", err)
+			}
+			if _, err := h.service.ExchangeCode(t.Context(), code, testClientID, testRedirect, verifier); err == nil {
+				t.Fatal("code must be single-use")
+			}
+			wrongPKCE, err := h.service.Authorize(t.Context(), defaultAuthorizeRequest(challenge))
+			if err != nil {
+				t.Fatal(err)
+			}
+			wrongCallback, err := h.service.Consent(t.Context(), wrongPKCE.Consent.PendingID, true, cookieFor("sess-1"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := h.service.ExchangeCode(t.Context(), queryParam(t, wrongCallback, "code"), testClientID, testRedirect, strings.Repeat("wrong-verifier", 4)); err == nil {
+				t.Fatal("a wrong PKCE verifier must fail")
+			}
+		})
+	}
+}
+
 func TestAppMetadataExposesOnlyRegisteredPublicFields(t *testing.T) {
 	handler, _ := newTestHandler(t)
 	for _, tc := range []struct {

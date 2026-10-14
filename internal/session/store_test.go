@@ -3,6 +3,7 @@ package session
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"testing"
 	"time"
 )
@@ -36,13 +37,38 @@ func TestUpdatePlatformRolesPreservesConcurrentSessionState(t *testing.T) {
 		t.Fatal(err)
 	}
 	updated, err := store.UpdatePlatformRoles(context.Background(), "session-1", "user-1", []string{"platform:points-auditor"}, now.Add(2*time.Second))
+	if !errors.Is(err, ErrNotFound) {
+		t.Fatalf("revoked session accepted role update: %v", err)
+	}
+	updated, err = store.Get(context.Background(), "session-1")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if updated.RevokedAt.IsZero() || updated.OrganizationID != "org-new" || len(updated.Roles) != 1 || updated.Roles[0] != "org:admin" {
 		t.Fatalf("concurrent session state was overwritten: %+v", updated)
 	}
-	if len(updated.PlatformRoles) != 1 || updated.PlatformRoles[0] != "platform:points-auditor" {
+	if len(updated.PlatformRoles) != 1 || updated.PlatformRoles[0] != "platform:points-admin" {
 		t.Fatalf("platform roles = %#v", updated.PlatformRoles)
+	}
+}
+
+func TestMemoryStalePutCannotClearRevocation(t *testing.T) {
+	store := NewMemoryStore()
+	ctx := context.Background()
+	now := time.Now().UTC()
+	original := Session{Subject: "fixture-user", CreatedAt: now, LastSeenAt: now}
+	if err := store.Put(ctx, "stale-write", original); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Revoke(ctx, "stale-write", now); err != nil {
+		t.Fatal(err)
+	}
+	original.LastSeenAt = now.Add(time.Minute)
+	if err := store.Put(ctx, "stale-write", original); err == nil {
+		t.Fatal("stale full-session write was accepted after revocation")
+	}
+	current, err := store.Get(ctx, "stale-write")
+	if err != nil || current.RevokedAt.IsZero() {
+		t.Fatal("revoked session was restored")
 	}
 }

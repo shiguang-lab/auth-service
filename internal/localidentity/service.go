@@ -167,7 +167,7 @@ func (s *Service) Session(response http.ResponseWriter, request *http.Request) {
 	}
 	manage := slices.Contains(value.PlatformRoles, platformroleadmin.IAMManagerRole)
 	writeJSON(response, http.StatusOK, map[string]any{
-		"authenticated": true, "subject": value.Subject, "displayName": value.DisplayName,
+		"authenticated": true, "issuer": s.cfg.IdentityIssuer, "subject": value.Subject, "displayName": value.DisplayName,
 		"preferredUsername": value.PreferredUsername, "entitlements": value.Entitlements,
 		"roles": value.Roles, "platformRoles": value.PlatformRoles,
 		"iamCapabilities": map[string]any{

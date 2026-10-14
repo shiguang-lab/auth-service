@@ -2,6 +2,7 @@ package session
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -43,6 +44,10 @@ func TestRedisUpdatePlatformRolesPreservesLatestSessionState(t *testing.T) {
 		t.Fatal(err)
 	}
 	updated, err := store.UpdatePlatformRoles(ctx, "session-1", "user-1", []string{"platform:points-auditor"}, now.Add(2*time.Second))
+	if !errors.Is(err, ErrNotFound) {
+		t.Fatalf("revoked session accepted role update: %v", err)
+	}
+	updated, err = store.Get(context.Background(), "session-1")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -8,6 +8,7 @@ import (
 )
 
 var ErrNotFound = errors.New("session not found")
+var ErrAlreadyExists = errors.New("session already exists")
 
 const CredentialKindLocalBroker = "local_broker"
 
@@ -41,11 +42,40 @@ type Session struct {
 
 type Store interface {
 	Get(context.Context, string) (Session, error)
+	// Put creates a new session; it must never replace an existing credential.
 	Put(context.Context, string, Session) error
+	Update(context.Context, string, string, Changes) (Session, error)
 	UpdatePlatformRoles(context.Context, string, string, []string, time.Time) (Session, error)
 	Revoke(context.Context, string, time.Time) error
 	Ping(context.Context) error
 	Close() error
+}
+
+type ProfileSummary struct{ Email, DisplayName, PreferredUsername string }
+type OrganizationContext struct {
+	ID, Name string
+	Roles    []string
+}
+
+// Changes cannot replace authentication, platform roles or revocation state.
+type Changes struct {
+	Profile      *ProfileSummary
+	Organization *OrganizationContext
+	LastSeenAt   time.Time
+}
+
+func applyChanges(value Session, changes Changes) Session {
+	if changes.Profile != nil {
+		value.Email, value.DisplayName, value.PreferredUsername = changes.Profile.Email, changes.Profile.DisplayName, changes.Profile.PreferredUsername
+	}
+	if changes.Organization != nil {
+		value.OrganizationID, value.OrganizationName = changes.Organization.ID, changes.Organization.Name
+		value.Roles = append([]string(nil), changes.Organization.Roles...)
+	}
+	if changes.LastSeenAt.After(value.LastSeenAt) {
+		value.LastSeenAt = changes.LastSeenAt
+	}
+	return value
 }
 
 type MemoryStore struct {
@@ -73,8 +103,23 @@ func (s *MemoryStore) Put(_ context.Context, id string, value Session) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if _, exists := s.sessions[id]; exists {
+		return ErrAlreadyExists
+	}
 	s.sessions[id] = clone(value)
 	return nil
+}
+
+func (s *MemoryStore) Update(_ context.Context, id, subject string, changes Changes) (Session, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	value, ok := s.sessions[id]
+	if !ok || subject == "" || value.Subject != subject || !value.RevokedAt.IsZero() {
+		return Session{}, ErrNotFound
+	}
+	value = applyChanges(value, changes)
+	s.sessions[id] = clone(value)
+	return clone(value), nil
 }
 
 func (s *MemoryStore) UpdatePlatformRoles(_ context.Context, id, subject string, roles []string, refreshedAt time.Time) (Session, error) {
@@ -84,8 +129,11 @@ func (s *MemoryStore) UpdatePlatformRoles(_ context.Context, id, subject string,
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	value, ok := s.sessions[id]
-	if !ok || value.Subject != subject {
+	if !ok || value.Subject != subject || !value.RevokedAt.IsZero() {
 		return Session{}, ErrNotFound
+	}
+	if refreshedAt.Before(value.PlatformRolesRefreshedAt) {
+		return clone(value), nil
 	}
 	value.PlatformRoles = append([]string(nil), roles...)
 	value.PlatformRolesRefreshedAt = refreshedAt
@@ -100,7 +148,9 @@ func (s *MemoryStore) Revoke(_ context.Context, id string, at time.Time) error {
 	if !ok {
 		return ErrNotFound
 	}
-	value.RevokedAt = at
+	if value.RevokedAt.IsZero() {
+		value.RevokedAt = at
+	}
 	s.sessions[id] = value
 	return nil
 }

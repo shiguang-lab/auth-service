@@ -1446,8 +1446,13 @@ func (s *Service) redirectOIDCResult(response http.ResponseWriter, request *http
 }
 
 func (s *Service) Session(response http.ResponseWriter, request *http.Request) {
+	response.Header().Set("Cache-Control", "no-store")
 	value, _, err := s.currentSession(request)
 	if err != nil {
+		if !errors.Is(err, session.ErrNotFound) {
+			writeJSON(response, http.StatusServiceUnavailable, map[string]string{"error": "session_unavailable"})
+			return
+		}
 		writeJSON(response, http.StatusUnauthorized, map[string]any{"authenticated": false})
 		return
 	}
@@ -1460,6 +1465,7 @@ func (s *Service) Session(response http.ResponseWriter, request *http.Request) {
 	}
 	writeJSON(response, http.StatusOK, map[string]any{
 		"authenticated":     true,
+		"issuer":            s.cfg.IdentityIssuer,
 		"subject":           value.Subject,
 		"displayName":       value.DisplayName,
 		"email":             value.Email,
@@ -1497,10 +1503,7 @@ func (s *Service) Profile(response http.ResponseWriter, request *http.Request) {
 		return
 	}
 	if value.Email != profile.Email || value.DisplayName != profile.DisplayName || value.PreferredUsername != profile.LoginName {
-		value.Email = profile.Email
-		value.DisplayName = profile.DisplayName
-		value.PreferredUsername = profile.LoginName
-		if err := s.sessions.Put(request.Context(), sessionID, value); err != nil {
+		if _, err := s.sessions.Update(request.Context(), sessionID, value.Subject, session.Changes{Profile: &session.ProfileSummary{Email: profile.Email, DisplayName: profile.DisplayName, PreferredUsername: profile.LoginName}}); err != nil {
 			s.logger.Warn("refresh session profile summary", "error", err)
 		}
 	}
@@ -1683,10 +1686,7 @@ func (s *Service) UploadAvatar(response http.ResponseWriter, request *http.Reque
 		return
 	}
 	if value.Email != updated.Email || value.DisplayName != updated.DisplayName || value.PreferredUsername != updated.LoginName {
-		value.Email = updated.Email
-		value.DisplayName = updated.DisplayName
-		value.PreferredUsername = updated.LoginName
-		if err := s.sessions.Put(request.Context(), sessionID, value); err != nil {
+		if _, err := s.sessions.Update(request.Context(), sessionID, value.Subject, session.Changes{Profile: &session.ProfileSummary{Email: updated.Email, DisplayName: updated.DisplayName, PreferredUsername: updated.LoginName}}); err != nil {
 			s.logger.Warn("refresh session after avatar upload", "error", err)
 		}
 	}
@@ -1774,10 +1774,7 @@ func (s *Service) UpdateProfile(response http.ResponseWriter, request *http.Requ
 		return
 	}
 	if value.Email != updated.Email || value.DisplayName != updated.DisplayName || value.PreferredUsername != updated.LoginName {
-		value.Email = updated.Email
-		value.DisplayName = updated.DisplayName
-		value.PreferredUsername = updated.LoginName
-		if err := s.sessions.Put(request.Context(), sessionID, value); err != nil {
+		if _, err := s.sessions.Update(request.Context(), sessionID, value.Subject, session.Changes{Profile: &session.ProfileSummary{Email: updated.Email, DisplayName: updated.DisplayName, PreferredUsername: updated.LoginName}}); err != nil {
 			s.logger.Warn("refresh session after profile update", "error", err)
 		}
 	}
@@ -1805,15 +1802,42 @@ func (s *Service) ResolveSession(request *http.Request) (session.Session, string
 }
 
 func (s *Service) Logout(response http.ResponseWriter, request *http.Request) {
+	response.Header().Set("Cache-Control", "no-store")
 	if !s.validOrigin(request) {
 		writeJSON(response, http.StatusForbidden, map[string]string{"error": "invalid_origin"})
 		return
 	}
-	value, sessionID, err := s.currentSession(request)
-	if err == nil {
-		_ = s.sessions.Revoke(request.Context(), sessionID, time.Now().UTC())
-		if err := s.zitadel.DeleteSession(request.Context(), value.UpstreamSessionID, value.UpstreamSessionToken); err != nil {
-			s.logger.Warn("delete upstream session", "error", err)
+	// Revocation must not depend on refreshing IAM roles or accepting the
+	// session for further business requests. Keep the cookie on store failures
+	// so the browser can retry the same session after an uncertain response.
+	var sessionID string
+	cookieCount := 0
+	for _, cookie := range request.Cookies() {
+		if cookie.Name == s.cfg.SessionCookieName {
+			cookieCount++
+			sessionID = cookie.Value
+		}
+	}
+	if cookieCount > 1 {
+		writeJSON(response, http.StatusBadRequest, map[string]string{"error": "ambiguous_session_cookie"})
+		return
+	}
+	if sessionID != "" {
+		value, err := s.sessions.Get(request.Context(), sessionID)
+		if err != nil && !errors.Is(err, session.ErrNotFound) {
+			writeJSON(response, http.StatusServiceUnavailable, map[string]string{"error": "logout_unavailable"})
+			return
+		}
+		if err == nil && value.RevokedAt.IsZero() {
+			if err := s.sessions.Revoke(request.Context(), sessionID, time.Now().UTC()); err != nil && !errors.Is(err, session.ErrNotFound) {
+				writeJSON(response, http.StatusServiceUnavailable, map[string]string{"error": "logout_unavailable"})
+				return
+			}
+			if value.UpstreamSessionID != "" && value.UpstreamSessionToken != "" {
+				if err := s.zitadel.DeleteSession(request.Context(), value.UpstreamSessionID, value.UpstreamSessionToken); err != nil {
+					s.logger.Warn("upstream logout failed after local revocation")
+				}
+			}
 		}
 	}
 	s.setSessionCookie(response, "", -1)
@@ -1846,8 +1870,10 @@ func (s *Service) currentSession(request *http.Request) (session.Session, string
 		return session.Session{}, "", session.ErrNotFound
 	}
 	if now.Sub(value.LastSeenAt) > 5*time.Minute {
-		value.LastSeenAt = now
-		_ = s.sessions.Put(request.Context(), cookie.Value, value)
+		value, err = s.sessions.Update(request.Context(), cookie.Value, value.Subject, session.Changes{LastSeenAt: now})
+		if err != nil {
+			return session.Session{}, "", err
+		}
 	}
 	return value, cookie.Value, nil
 }

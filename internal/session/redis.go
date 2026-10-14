@@ -78,53 +78,96 @@ func (s *RedisStore) Put(ctx context.Context, id string, value Session) error {
 	if err != nil {
 		return fmt.Errorf("encrypt redis session: %w", err)
 	}
-	if err := s.client.Set(ctx, s.key(id), body, s.absoluteTTL).Err(); err != nil {
-		return fmt.Errorf("put session in redis: %w", err)
+	created, err := s.client.SetNX(ctx, s.key(id), body, s.absoluteTTL).Result()
+	if err != nil {
+		return fmt.Errorf("create session in redis: %w", err)
+	}
+	if !created {
+		return ErrAlreadyExists
 	}
 	return nil
 }
 
+func (s *RedisStore) Update(ctx context.Context, id, subject string, changes Changes) (Session, error) {
+	return s.mutate(ctx, id, func(value Session) (Session, error) {
+		if subject == "" || value.Subject != subject || !value.RevokedAt.IsZero() {
+			return Session{}, ErrNotFound
+		}
+		return applyChanges(value, changes), nil
+	})
+}
+
 func (s *RedisStore) UpdatePlatformRoles(ctx context.Context, id, subject string, roles []string, refreshedAt time.Time) (Session, error) {
-	if id == "" || subject == "" {
+	return s.mutate(ctx, id, func(value Session) (Session, error) {
+		if subject == "" || value.Subject != subject || !value.RevokedAt.IsZero() {
+			return Session{}, ErrNotFound
+		}
+		if !refreshedAt.Before(value.PlatformRolesRefreshedAt) {
+			value.PlatformRoles = append([]string(nil), roles...)
+			value.PlatformRolesRefreshedAt = refreshedAt
+		}
+		return value, nil
+	})
+}
+
+func (s *RedisStore) Revoke(ctx context.Context, id string, at time.Time) error {
+	_, err := s.mutate(ctx, id, func(value Session) (Session, error) {
+		if value.RevokedAt.IsZero() {
+			value.RevokedAt = at
+		}
+		return value, nil
+	})
+	return err
+}
+
+// All existing-session writes use the latest encrypted value, preserve its TTL,
+// and conflict with concurrent revocation. XX also prevents recreating a key
+// that expires while an update is in flight.
+func (s *RedisStore) mutate(ctx context.Context, id string, change func(Session) (Session, error)) (Session, error) {
+	if id == "" {
 		return Session{}, ErrNotFound
 	}
 	key := s.key(id)
 	var updated Session
-	for range 3 {
+	for range 8 {
 		err := s.client.Watch(ctx, func(tx *redis.Tx) error {
 			body, err := tx.Get(ctx, key).Bytes()
 			if errors.Is(err, redis.Nil) {
 				return ErrNotFound
 			}
 			if err != nil {
-				return fmt.Errorf("get session for platform role update: %w", err)
+				return fmt.Errorf("read session for update: %w", err)
 			}
 			plaintext, err := s.codec.Open(body, key)
 			if err != nil {
-				return fmt.Errorf("decrypt session for platform role update: %w", err)
+				return fmt.Errorf("decrypt session for update: %w", err)
 			}
 			var value Session
 			if err := json.Unmarshal(plaintext, &value); err != nil {
-				return fmt.Errorf("decode session for platform role update: %w", err)
+				return fmt.Errorf("decode session for update: %w", err)
 			}
-			if value.Subject != subject {
-				return ErrNotFound
+			value, err = change(value)
+			if err != nil {
+				return err
 			}
-			value.PlatformRoles = append([]string(nil), roles...)
-			value.PlatformRolesRefreshedAt = refreshedAt
 			plaintext, err = json.Marshal(value)
 			if err != nil {
-				return fmt.Errorf("encode session platform roles: %w", err)
+				return fmt.Errorf("encode session update: %w", err)
 			}
 			body, err = s.codec.Seal(plaintext, key)
 			if err != nil {
-				return fmt.Errorf("encrypt session platform roles: %w", err)
+				return fmt.Errorf("encrypt session update: %w", err)
 			}
-			if _, err := tx.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
-				pipe.Set(ctx, key, body, redis.KeepTTL)
+			var written *redis.BoolCmd
+			_, err = tx.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
+				written = pipe.SetXX(ctx, key, body, redis.KeepTTL)
 				return nil
-			}); err != nil {
+			})
+			if err != nil {
 				return err
+			}
+			if !written.Val() {
+				return ErrNotFound
 			}
 			updated = value
 			return nil
@@ -135,29 +178,9 @@ func (s *RedisStore) UpdatePlatformRoles(ctx context.Context, id, subject string
 		if err != nil {
 			return Session{}, err
 		}
-		return updated, nil
+		return clone(updated), nil
 	}
-	return Session{}, errors.New("update platform roles conflicted repeatedly")
-}
-
-func (s *RedisStore) Revoke(ctx context.Context, id string, at time.Time) error {
-	value, err := s.Get(ctx, id)
-	if err != nil {
-		return err
-	}
-	value.RevokedAt = at
-	body, err := json.Marshal(value)
-	if err != nil {
-		return fmt.Errorf("encode revoked session: %w", err)
-	}
-	body, err = s.codec.Seal(body, s.key(id))
-	if err != nil {
-		return fmt.Errorf("encrypt revoked session: %w", err)
-	}
-	if err := s.client.Set(ctx, s.key(id), body, redis.KeepTTL).Err(); err != nil {
-		return fmt.Errorf("revoke redis session: %w", err)
-	}
-	return nil
+	return Session{}, errors.New("session update conflicted repeatedly")
 }
 
 func (s *RedisStore) Ping(ctx context.Context) error {

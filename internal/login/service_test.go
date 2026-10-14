@@ -935,6 +935,32 @@ func TestRegisterMapsDuplicateUserToConflict(t *testing.T) {
 	}
 }
 
+func TestSessionSuppliesIssuerAndKeepsRoleContextsDistinct(t *testing.T) {
+	service, _, _, store := newDirectLoginTestService()
+	service.cfg.IdentityIssuer = "https://shiguanglab.com"
+	now := time.Now()
+	err := store.Put(context.Background(), "issuer-fixture", session.Session{Subject: "creator", Roles: []string{"huiguang:creator"}, PlatformRoles: []string{"platform:admin"}, CreatedAt: now, LastSeenAt: now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := httptest.NewRequest(http.MethodGet, "/api/auth/session", nil)
+	r.AddCookie(&http.Cookie{Name: service.cfg.SessionCookieName, Value: "issuer-fixture"})
+	w := httptest.NewRecorder()
+	service.Session(w, r)
+	var body struct {
+		Issuer        string   `json:"issuer"`
+		Subject       string   `json:"subject"`
+		Roles         []string `json:"roles"`
+		PlatformRoles []string `json:"platformRoles"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if w.Code != 200 || body.Issuer != service.cfg.IdentityIssuer || body.Subject != "creator" || len(body.Roles) != 1 || len(body.PlatformRoles) != 1 {
+		t.Fatal("session contract missing issuer or role contexts")
+	}
+}
+
 func newDirectLoginTestService() (*Service, *fakeTransactionRepository, *fakeZitadelSessionClient, *session.MemoryStore) {
 	transactions := &fakeTransactionRepository{
 		attempts:     make(map[string]loginAttempt),

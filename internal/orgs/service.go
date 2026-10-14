@@ -363,7 +363,13 @@ func (s *Service) SwitchContextHandler(response http.ResponseWriter, request *ht
 		current.Roles = membership.Roles
 	}
 	current.LastSeenAt = time.Now().UTC()
-	if err := s.sessions.Put(request.Context(), sessionID, current); err != nil {
+	if _, err := s.sessions.Update(request.Context(), sessionID, current.Subject, session.Changes{
+		Organization: &session.OrganizationContext{ID: current.OrganizationID, Name: current.OrganizationName, Roles: current.Roles}, LastSeenAt: current.LastSeenAt,
+	}); err != nil {
+		if errors.Is(err, session.ErrNotFound) {
+			writeJSON(response, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+			return
+		}
 		s.serverError(response, err)
 		return
 	}

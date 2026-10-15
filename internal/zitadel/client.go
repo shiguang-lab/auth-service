@@ -269,9 +269,12 @@ func (c *Client) RetrieveIdentityProviderIntent(ctx context.Context, intentID, i
 	}
 	var retrieved struct {
 		IDPInformation struct {
-			IDPID    string `json:"idpId"`
-			UserID   string `json:"userId"`
-			UserName string `json:"userName"`
+			IDPID          string `json:"idpId"`
+			UserID         string `json:"userId"`
+			UserName       string `json:"userName"`
+			RawInformation struct {
+				Email string `json:"email"`
+			} `json:"rawInformation"`
 		} `json:"idpInformation"`
 		UserID       string `json:"userId"`
 		AddHumanUser struct {
@@ -316,6 +319,9 @@ func (c *Client) RetrieveIdentityProviderIntent(ctx context.Context, intentID, i
 	if info.Email == "" {
 		info.Email = retrieved.CreateUser.Human.Email.Email
 	}
+	if info.Email == "" {
+		info.Email = retrieved.IDPInformation.RawInformation.Email
+	}
 	if info.DisplayName == "" {
 		info.DisplayName = retrieved.CreateUser.Human.Profile.DisplayName
 	}
@@ -355,7 +361,7 @@ func (c *Client) ListIDPLinks(ctx context.Context, userID string) ([]IDPLink, er
 }
 
 func (c *Client) CreateHumanUser(ctx context.Context, username, email, password string) (CreatedUser, error) {
-	return c.createHumanUser(ctx, username, email, password, nil)
+	return c.createHumanUser(ctx, username, email, password, nil, false)
 }
 
 type PasswordPolicy struct {
@@ -389,21 +395,25 @@ func (c *Client) CreateHumanUserWithIDPLink(
 	ctx context.Context,
 	username, email, password string,
 	link IDPLink,
+	emailVerified bool,
 ) (CreatedUser, error) {
-	return c.createHumanUser(ctx, username, email, password, &link)
+	return c.createHumanUser(ctx, username, email, password, &link, emailVerified)
 }
 
-func (c *Client) createHumanUser(ctx context.Context, username, email, password string, link *IDPLink) (CreatedUser, error) {
+func (c *Client) createHumanUser(ctx context.Context, username, email, password string, link *IDPLink, emailVerified bool) (CreatedUser, error) {
+	emailDetails := map[string]any{"email": email}
+	if emailVerified {
+		emailDetails["isVerified"] = true
+	} else {
+		emailDetails["sendCode"] = map[string]any{}
+	}
 	human := map[string]any{
 		"profile": map[string]string{
 			"givenName":   username,
 			"familyName":  username,
 			"displayName": username,
 		},
-		"email": map[string]any{
-			"email":    email,
-			"sendCode": map[string]any{},
-		},
+		"email": emailDetails,
 		"password": map[string]any{
 			"password":       password,
 			"changeRequired": false,

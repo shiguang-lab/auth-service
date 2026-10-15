@@ -106,7 +106,7 @@ type zitadelSessionClient interface {
 	DeleteSession(context.Context, string, string) error
 	CreateHumanUser(context.Context, string, string, string) (zitadel.CreatedUser, error)
 	GetPasswordPolicy(context.Context) (zitadel.PasswordPolicy, error)
-	CreateHumanUserWithIDPLink(context.Context, string, string, string, zitadel.IDPLink) (zitadel.CreatedUser, error)
+	CreateHumanUserWithIDPLink(context.Context, string, string, string, zitadel.IDPLink, bool) (zitadel.CreatedUser, error)
 	ListAuthorizations(context.Context, zitadel.AuthorizationFilter) ([]zitadel.Authorization, error)
 	StartIdentityProviderIntent(context.Context, string, string, string) (string, error)
 	RetrieveIdentityProviderIntent(context.Context, string, string) (zitadel.IDPInformation, error)
@@ -558,6 +558,10 @@ func (s *Service) FederatedRegistrationContext(response http.ResponseWriter, req
 		writeJSON(response, http.StatusBadRequest, map[string]string{"error": "expired_registration"})
 		return
 	}
+	if pending.Provider == "google" && !emailPattern.MatchString(pending.SuggestedEmail) {
+		writeJSON(response, http.StatusBadRequest, map[string]string{"error": "provider_email_missing"})
+		return
+	}
 	policy, err := s.zitadel.GetPasswordPolicy(request.Context())
 	if err != nil {
 		s.serverError(response, err)
@@ -577,6 +581,7 @@ func (s *Service) FederatedRegistrationContext(response http.ResponseWriter, req
 		"csrfToken":      pending.CSRFToken,
 		"provider":       pending.Provider,
 		"email":          pending.SuggestedEmail,
+		"emailReadOnly":  pending.Provider == "google",
 		"username":       pending.ExternalUserName,
 		"displayName":    pending.SuggestedName,
 		"passwordPolicy": policy,
@@ -639,12 +644,28 @@ func (s *Service) RegisterFederated(response http.ResponseWriter, request *http.
 			s.logger.Error("restore federated registration", "error", err)
 		}
 	}
+	googleRegistration := pending.Provider == "google"
+	if googleRegistration {
+		providerEmail := strings.ToLower(strings.TrimSpace(pending.SuggestedEmail))
+		if !emailPattern.MatchString(providerEmail) || len(providerEmail) > 200 {
+			restorePending()
+			writeJSON(response, http.StatusBadRequest, map[string]string{"error": "provider_email_missing"})
+			return
+		}
+		if input.Email != providerEmail {
+			restorePending()
+			writeJSON(response, http.StatusBadRequest, map[string]string{"error": "provider_email_mismatch"})
+			return
+		}
+		input.Email = providerEmail
+	}
 	created, err := s.zitadel.CreateHumanUserWithIDPLink(
 		request.Context(),
 		input.Username,
 		input.Email,
 		input.Password,
 		zitadel.IDPLink{IDPID: pending.IDPID, UserID: pending.ExternalUserID, UserName: pending.ExternalUserName},
+		googleRegistration,
 	)
 	if err != nil {
 		restorePending()
@@ -1250,7 +1271,7 @@ func (s *Service) federatedCallback(response http.ResponseWriter, request *http.
 		IDPID:            info.IDPID,
 		ExternalUserID:   info.UserID,
 		ExternalUserName: firstNonEmpty(info.UserName, info.UserID),
-		SuggestedEmail:   info.Email,
+		SuggestedEmail:   strings.ToLower(strings.TrimSpace(info.Email)),
 		SuggestedName:    info.DisplayName,
 		ReturnTo:         tx.ReturnTo,
 		CreatedAt:        time.Now().UTC(),

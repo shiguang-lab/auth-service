@@ -267,6 +267,9 @@ func TestFederatedRegistrationCreatesLinkedUserAndSession(t *testing.T) {
 	if response.Code != http.StatusCreated || upstream.createdLink.UserID != "external-user" || upstream.createdLink.IDPID != "github-idp" {
 		t.Fatalf("status=%d body=%s link=%#v", response.Code, response.Body.String(), upstream.createdLink)
 	}
+	if upstream.createdEmailVerified {
+		t.Fatal("non-Google registration must still verify the email")
+	}
 	var body map[string]string
 	if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
 		t.Fatal(err)
@@ -1112,6 +1115,8 @@ func (f *fakeTransactionRepository) close() error {
 }
 
 type fakeZitadelSessionClient struct {
+	createdEmailVerified bool
+
 	passwordPolicyErr error
 	passwordSession   zitadel.Session
 	emailOTPChallenge zitadel.EmailOTPChallenge
@@ -1206,12 +1211,13 @@ func (f *fakeZitadelSessionClient) CreateHumanUser(_ context.Context, username, 
 	return zitadel.CreatedUser{ID: "created-user"}, nil
 }
 
-func (f *fakeZitadelSessionClient) CreateHumanUserWithIDPLink(_ context.Context, username, email, password string, link zitadel.IDPLink) (zitadel.CreatedUser, error) {
+func (f *fakeZitadelSessionClient) CreateHumanUserWithIDPLink(_ context.Context, username, email, password string, link zitadel.IDPLink, emailVerified bool) (zitadel.CreatedUser, error) {
 	f.calls++
 	f.createdUsername = username
 	f.createdEmail = email
 	f.createdPassword = password
 	f.createdLink = link
+	f.createdEmailVerified = emailVerified
 	if f.err != nil {
 		return zitadel.CreatedUser{}, f.err
 	}

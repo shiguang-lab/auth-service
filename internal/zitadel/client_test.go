@@ -42,6 +42,61 @@ func TestCreateUserPreservesValidationMessage(t *testing.T) {
 	}
 }
 
+func TestUserCreationEmailVerificationMode(t *testing.T) {
+	for _, mode := range []string{"ordinary", "linked", "verified-linked"} {
+		t.Run(mode, func(t *testing.T) {
+			var received struct {
+				Human struct {
+					Email map[string]any `json:"email"`
+				} `json:"human"`
+			}
+			server := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+				if err := json.NewDecoder(request.Body).Decode(&received); err != nil {
+					t.Error(err)
+				}
+				_, _ = response.Write([]byte(`{"id":"created-user"}`))
+			}))
+			defer server.Close()
+			client := &Client{baseURL: server.URL, http: server.Client()}
+			var err error
+			if mode == "ordinary" {
+				_, err = client.CreateHumanUser(context.Background(), "alice", "alice@sina.com", "Password123!")
+			} else {
+				_, err = client.CreateHumanUserWithIDPLink(context.Background(), "alice", "alice@sina.com", "Password123!", IDPLink{IDPID: "idp", UserID: "external"}, mode == "verified-linked")
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, sendsCode := received.Human.Email["sendCode"]
+			if mode == "verified-linked" {
+				if received.Human.Email["isVerified"] != true || sendsCode {
+					t.Fatalf("email=%#v", received.Human.Email)
+				}
+			} else if !sendsCode || received.Human.Email["isVerified"] != nil {
+				t.Fatalf("email=%#v", received.Human.Email)
+			}
+		})
+	}
+}
+
+func TestIdentityProviderEmailUsesTrustedIntentInformation(t *testing.T) {
+	for _, payload := range []string{
+		`{"idpInformation":{"idpId":"google-idp","userId":"subject"},"addHumanUser":{"email":{"email":"alice@sina.com"}}}`,
+		`{"idpInformation":{"idpId":"google-idp","userId":"subject"},"createUser":{"human":{"email":{"email":"alice@sina.com"}}}}`,
+		`{"idpInformation":{"idpId":"google-idp","userId":"subject","rawInformation":{"email":"alice@sina.com"}}}`,
+	} {
+		server := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+			_, _ = response.Write([]byte(payload))
+		}))
+		client := &Client{baseURL: server.URL, http: server.Client()}
+		info, err := client.RetrieveIdentityProviderIntent(context.Background(), "intent", "token")
+		server.Close()
+		if err != nil || info.Email != "alice@sina.com" || info.IDPID != "google-idp" {
+			t.Fatalf("info=%#v err=%v", info, err)
+		}
+	}
+}
+
 func TestSearchUsersUsesSchemaSpecificQueryBodies(t *testing.T) {
 	var bodies []map[string]any
 	server := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {

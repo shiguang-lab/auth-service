@@ -143,6 +143,11 @@ Website uses this policy for its password guidance and validation; ZITADEL enfor
 the policy when creating users. Registration validation failures return
 `{ "error": "registration_rejected", "message": "..." }` with the upstream reason.
 
+Google registration exposes `emailReadOnly: true` and uses the email from the
+server-side identity-provider transaction. The email cannot be replaced at
+registration and is marked verified without sending a verification email,
+regardless of its domain. Other registration channels retain email verification.
+
 OAuth clients are resolved through the shared registry. Existing deployments
 may keep the `OAUTH_CLIENT_*` variables. Set `OAUTH_CLIENTS_JSON` to a JSON array
 to register several native applications; the device confirmation page reads the

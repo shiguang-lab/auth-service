@@ -37,11 +37,14 @@ type Session struct {
 	CredentialKind           string    `json:"credential_kind,omitempty"`
 	CredentialExpiresAt      time.Time `json:"credential_expires_at,omitempty"`
 	BrokerProductID          string    `json:"broker_product_id,omitempty"`
+	DeviceClientID           string    `json:"device_client_id,omitempty"`
+	DeviceGrantCredential    string    `json:"device_grant_credential,omitempty"`
 }
 
 type Store interface {
 	Get(context.Context, string) (Session, error)
 	Put(context.Context, string, Session) error
+	TouchDeviceGrant(context.Context, string, string, time.Time, time.Duration) (Session, error)
 	UpdatePlatformRoles(context.Context, string, string, []string, time.Time) (Session, error)
 	Revoke(context.Context, string, time.Time) error
 	Ping(context.Context) error
@@ -75,6 +78,21 @@ func (s *MemoryStore) Put(_ context.Context, id string, value Session) error {
 	defer s.mu.Unlock()
 	s.sessions[id] = clone(value)
 	return nil
+}
+
+func (s *MemoryStore) TouchDeviceGrant(_ context.Context, id, clientID string, now time.Time, ttl time.Duration) (Session, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	value, ok := s.sessions[id]
+	if !ok {
+		return Session{}, ErrNotFound
+	}
+	updated, err := touchDevice(value, clientID, now, ttl)
+	if err != nil {
+		return Session{}, err
+	}
+	s.sessions[id] = clone(updated)
+	return clone(updated), nil
 }
 
 func (s *MemoryStore) UpdatePlatformRoles(_ context.Context, id, subject string, roles []string, refreshedAt time.Time) (Session, error) {

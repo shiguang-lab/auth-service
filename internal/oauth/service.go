@@ -87,6 +87,7 @@ type ServiceOptions struct {
 }
 
 type Service struct {
+	deviceDirectory      deviceDirectory
 	registry             *Registry
 	store                Store
 	sessions             session.Store
@@ -163,8 +164,10 @@ func (s *Service) CreateWebSessionTicket(ctx context.Context, accessToken, retur
 	if err != nil {
 		return WebSessionResponse{}, ErrInvalidGrant
 	}
-	if _, err := s.sessionByID(ctx, binding.SessionCredential); err != nil {
-		return WebSessionResponse{}, ErrInvalidGrant
+	if binding.DeviceGrantCredential == "" {
+		if _, err := s.sessionByID(ctx, binding.SessionCredential); err != nil {
+			return WebSessionResponse{}, ErrInvalidGrant
+		}
 	}
 	policy, ok := s.registry.Client(binding.ClientID)
 	if !ok {
@@ -185,6 +188,12 @@ func (s *Service) CreateWebSessionTicket(ctx context.Context, accessToken, retur
 	if err != nil || parsed.Scheme != expected.Scheme || parsed.Host != expected.Host {
 		return WebSessionResponse{}, ErrInvalidGrant
 	}
+	if binding.DeviceGrantCredential != "" {
+		binding.SessionCredential, err = s.createDeviceSession(ctx, binding.DeviceGrantCredential, policy)
+		if err != nil {
+			return WebSessionResponse{}, err
+		}
+	}
 	ticket, err := randomToken(32)
 	if err != nil {
 		return WebSessionResponse{}, err
@@ -201,7 +210,19 @@ func (s *Service) ConsumeWebSessionTicket(ctx context.Context, ticket string) (W
 	if err != nil {
 		return WebSessionTicket{}, ErrInvalidGrant
 	}
-	if _, err := s.sessionByID(ctx, value.SessionCredential); err != nil {
+	stored, err := s.sessions.Get(ctx, value.SessionCredential)
+	if err != nil {
+		return WebSessionTicket{}, err
+	}
+	if stored.CredentialKind == session.CredentialKindDeviceSession {
+		target, err := url.Parse(value.ReturnTo)
+		if err != nil {
+			return WebSessionTicket{}, ErrInvalidGrant
+		}
+		if _, err := s.ResolveDeviceSession(ctx, stored, target.Host); err != nil {
+			return WebSessionTicket{}, err
+		}
+	} else if _, err := s.sessionByID(ctx, value.SessionCredential); err != nil {
 		return WebSessionTicket{}, ErrInvalidGrant
 	}
 	return value, nil
@@ -501,7 +522,7 @@ func (s *Service) ExchangeDevice(ctx context.Context, deviceCode, clientID strin
 	if _, err := s.sessionByID(ctx, grant.SessionCredential); err != nil {
 		return TokenResponse{}, ErrInvalidGrant
 	}
-	return s.issue(ctx, policy, claimSet{Subject: grant.Subject, SessionID: grant.SessionID, SessionCredential: grant.SessionCredential, DisplayName: grant.DisplayName, OrganizationID: grant.OrganizationID, Roles: grant.Roles, Entitlements: grant.Entitlements, Scope: grant.Scope})
+	return s.issueForSession(ctx, policy, claimSet{Subject: grant.Subject, SessionID: grant.SessionID, SessionCredential: grant.SessionCredential, DisplayName: grant.DisplayName, OrganizationID: grant.OrganizationID, Roles: grant.Roles, Entitlements: grant.Entitlements, Scope: grant.Scope})
 }
 
 // TokenResponse is the RFC 6749 §5.1 token endpoint payload.
@@ -535,7 +556,7 @@ func (s *Service) ExchangeCode(ctx context.Context, code, clientID, redirectURI,
 	if _, err := s.sessionByID(ctx, stored.SessionCredential); err != nil {
 		return TokenResponse{}, ErrInvalidGrant
 	}
-	return s.issue(ctx, policy, claimSet{
+	return s.issueForSession(ctx, policy, claimSet{
 		Subject:           stored.Subject,
 		SessionID:         stored.SessionID,
 		SessionCredential: stored.SessionCredential,
@@ -548,40 +569,56 @@ func (s *Service) ExchangeCode(ctx context.Context, code, clientID, redirectURI,
 }
 
 // Refresh rotates a refresh token and returns a fresh token pair.
-func (s *Service) Refresh(ctx context.Context, refreshToken, clientID string) (TokenResponse, error) {
+func (s *Service) Refresh(ctx context.Context, refreshToken, clientID string, userActivity bool) (TokenResponse, error) {
 	policy, ok := s.registry.Client(clientID)
 	if !ok {
 		return TokenResponse{}, ErrInvalidClient
 	}
+	peek, err := s.store.Refresh(ctx, hashToken(refreshToken))
+	if err != nil {
+		if errors.Is(err, ErrRefreshInvalid) {
+			return TokenResponse{}, ErrInvalidGrant
+		}
+		return TokenResponse{}, err
+	}
+	var value session.Session
+	// Resolve dependencies before consuming a device token, so an IAM outage
+	// does not destroy a usable credential. Legacy token semantics stay unchanged.
+	if peek.DeviceGrantCredential != "" && peek.ClientID == clientID && peek.UsedAt.IsZero() {
+		value, err = s.refreshDeviceGrant(ctx, peek.DeviceGrantCredential, policy, userActivity)
+		if err != nil {
+			return TokenResponse{}, err
+		}
+	}
 	stored, err := s.store.ConsumeRefresh(ctx, hashToken(refreshToken), s.now())
 	if err != nil {
 		if errors.Is(err, ErrRefreshInvalid) || errors.Is(err, ErrRefreshReused) {
+			if errors.Is(err, ErrRefreshReused) {
+				_ = s.revokeDeviceGrant(ctx, stored.DeviceGrantCredential)
+			}
 			return TokenResponse{}, ErrInvalidGrant
 		}
 		return TokenResponse{}, err
 	}
 	if stored.ClientID != clientID {
-		// A refresh token presented by the wrong client is a strong signal of
-		// theft; destroy the family rather than merely refusing.
 		_ = s.store.RevokeFamily(ctx, stored.FamilyID)
+		_ = s.revokeDeviceGrant(ctx, stored.DeviceGrantCredential)
 		return TokenResponse{}, ErrInvalidGrant
 	}
-	value, err := s.sessionByID(ctx, stored.SessionCredential)
-	if err != nil {
-		_ = s.store.RevokeFamily(ctx, stored.FamilyID)
-		return TokenResponse{}, ErrInvalidGrant
+	if stored.DeviceGrantCredential == "" {
+		value, err = s.sessionByID(ctx, stored.SessionCredential)
+		if err != nil {
+			_ = s.store.RevokeFamily(ctx, stored.FamilyID)
+			return TokenResponse{}, ErrInvalidGrant
+		}
 	}
 	return s.issue(ctx, policy, claimSet{
-		Subject:           stored.Subject,
-		SessionID:         stored.SessionID,
-		SessionCredential: stored.SessionCredential,
-		DisplayName:       value.DisplayName,
-		OrganizationID:    value.OrganizationID,
-		Roles:             mergeRoles(value.PlatformRoles, value.Roles),
-		Entitlements:      value.Entitlements,
-		Scope:             stored.Scope,
-		FamilyID:          stored.FamilyID,
-		Generation:        stored.Generation,
+		Subject: stored.Subject, SessionID: stored.SessionID,
+		SessionCredential: stored.SessionCredential, DeviceGrantCredential: stored.DeviceGrantCredential,
+		DeviceExpiresAt: value.CredentialExpiresAt,
+		DisplayName:     value.DisplayName, OrganizationID: value.OrganizationID,
+		Roles: mergeRoles(value.PlatformRoles, value.Roles), Entitlements: value.Entitlements,
+		Scope: stored.Scope, FamilyID: stored.FamilyID, Generation: stored.Generation,
 	})
 }
 
@@ -591,21 +628,39 @@ func (s *Service) Revoke(ctx context.Context, token string) error {
 	if strings.TrimSpace(token) == "" {
 		return nil
 	}
+	stored, err := s.store.Refresh(ctx, hashToken(token))
+	if err != nil && !errors.Is(err, ErrRefreshInvalid) {
+		return err
+	}
+	if err == nil {
+		if err := s.revokeDeviceGrant(ctx, stored.DeviceGrantCredential); err != nil {
+			return err
+		}
+	}
 	return s.store.RevokeRefresh(ctx, hashToken(token))
 }
 
 // claimSet is the identity payload carried by a freshly minted token pair.
 type claimSet struct {
-	Subject           string
-	SessionID         string
-	SessionCredential string
-	DisplayName       string
-	OrganizationID    string
-	Roles             []string
-	Entitlements      []string
-	Scope             []string
-	FamilyID          string
-	Generation        int
+	DeviceGrantCredential string
+	DeviceExpiresAt       time.Time
+	Subject               string
+	SessionID             string
+	SessionCredential     string
+	DisplayName           string
+	OrganizationID        string
+	Roles                 []string
+	Entitlements          []string
+	Scope                 []string
+	FamilyID              string
+	Generation            int
+}
+
+func (s *Service) refreshTTL(policy ClientPolicy, claims claimSet) time.Duration {
+	if claims.DeviceGrantCredential != "" && policy.SessionPolicy != nil {
+		return claims.DeviceExpiresAt.Sub(s.now())
+	}
+	return policy.RefreshTTL
 }
 
 func (s *Service) issue(ctx context.Context, policy ClientPolicy, claims claimSet) (TokenResponse, error) {
@@ -626,7 +681,7 @@ func (s *Service) issue(ctx context.Context, policy ClientPolicy, claims claimSe
 		return TokenResponse{}, fmt.Errorf("issue access token: %w", err)
 	}
 	if containsString(claims.Scope, ScopeWebSession) {
-		if err := s.store.PutAccessBinding(ctx, hashToken(accessToken), SessionBinding{SessionCredential: claims.SessionCredential, ClientID: policy.ClientID}, policy.AccessTTL); err != nil {
+		if err := s.store.PutAccessBinding(ctx, hashToken(accessToken), SessionBinding{SessionCredential: claims.SessionCredential, ClientID: policy.ClientID, DeviceGrantCredential: claims.DeviceGrantCredential}, policy.AccessTTL); err != nil {
 			return TokenResponse{}, err
 		}
 	}
@@ -651,16 +706,17 @@ func (s *Service) issue(ctx context.Context, policy ClientPolicy, claims claimSe
 		}
 	}
 	if err := s.store.PutRefresh(ctx, RefreshToken{
-		TokenHash:         hashToken(refreshToken),
-		FamilyID:          familyID,
-		ClientID:          policy.ClientID,
-		Subject:           claims.Subject,
-		SessionID:         claims.SessionID,
-		SessionCredential: claims.SessionCredential,
-		Scope:             claims.Scope,
-		Generation:        claims.Generation + 1,
-		CreatedAt:         now,
-	}, policy.RefreshTTL); err != nil {
+		TokenHash:             hashToken(refreshToken),
+		DeviceGrantCredential: claims.DeviceGrantCredential,
+		FamilyID:              familyID,
+		ClientID:              policy.ClientID,
+		Subject:               claims.Subject,
+		SessionID:             claims.SessionID,
+		SessionCredential:     claims.SessionCredential,
+		Scope:                 claims.Scope,
+		Generation:            claims.Generation + 1,
+		CreatedAt:             now,
+	}, s.refreshTTL(policy, claims)); err != nil {
 		return TokenResponse{}, err
 	}
 	response.RefreshToken = refreshToken
@@ -696,7 +752,7 @@ func (s *Service) sessionByID(ctx context.Context, sessionID string) (session.Se
 		}
 		return session.Session{}, err
 	}
-	if value.CredentialKind == session.CredentialKindLocalBroker {
+	if value.CredentialKind == session.CredentialKindLocalBroker || value.CredentialKind == session.CredentialKindDeviceGrant || value.CredentialKind == session.CredentialKindDeviceSession {
 		return session.Session{}, ErrNoSession
 	}
 	now := s.now()

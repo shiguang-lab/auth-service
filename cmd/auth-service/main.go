@@ -192,12 +192,17 @@ func main() {
 		configuredClients := cfg.EffectiveOAuthClients()
 		clientPolicies := make([]oauthservice.ClientPolicy, 0, len(configuredClients))
 		for _, client := range configuredClients {
+			if client.SessionPolicy != nil && directory == nil {
+				logger.Error("device sessionPolicy requires an account directory", "client", client.ClientID)
+				os.Exit(1)
+			}
 			clientPolicies = append(clientPolicies, oauthservice.ClientPolicy{
 				ClientID: client.ClientID, Name: client.Name, RedirectURIs: client.RedirectURIs,
 				Scopes: client.Scopes, Audience: client.Audience, WebAppURL: client.WebAppURL,
 				RequiredEntitlements: client.RequiredEntitlements,
 				LogoURL:              client.LogoURL, AppCallbackURL: client.AppCallbackURL,
 				AccessTTL: cfg.OAuthAccessTokenTTL, RefreshTTL: cfg.OAuthRefreshTokenTTL,
+				SessionPolicy: client.SessionPolicy,
 			})
 		}
 		registry, err := oauthservice.NewRegistry(clientPolicies)
@@ -243,6 +248,13 @@ func main() {
 			os.Exit(1)
 		}
 		api.WithOAuth(oauthservice.NewHandler(oauthService, logger))
+		if directory != nil {
+			oauthService.WithDeviceDirectory(directory)
+		}
+		decision.WithDeviceSessions(oauthService)
+		if login != nil {
+			login.WithDeviceSessions(oauthService)
+		}
 		logger.Info("oauth authorization server enabled",
 			"issuer", cfg.OAuthIssuer,
 			"clients", len(clientPolicies),

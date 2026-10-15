@@ -5,12 +5,18 @@ Add both to `ALLOWED_RETURN_ORIGINS` and grant `plasmic:access` through IAM poli
 The gateway authorizes the product with audience `plasmic-api`; Studio validates
 RS256 `sg-identity+jwt` assertions and references users by `sub` in business tables.
 
-Register the `plasmicapp` public native client with redirect URI
-`http://127.0.0.1/callback`, scope `web:session`, audience `plasmicapp`, webAppUrl
-`https://studio.plasmic.shiguanglab.com/`, and required entitlement `plasmic:access`.
-Add the registration to `OAUTH_CLIENTS_JSON` without removing existing clients.
-The native authorization-code flow uses PKCE S256 and consumes an IAM web-session
-ticket in Electron. No product password or refresh token store is required.
+Register `plasmicapp` with the exact redirect URI
+`https://shiguanglab.com/auth/apps/plasmicapp/callback`, scopes
+`web:session offline_access`, audience `plasmicapp`, webAppUrl
+`https://studio.plasmic.shiguanglab.com/`, and entitlement `plasmic:access`.
+Set `sessionPolicy` to `{"type":"device","idleTimeoutSeconds":2592000}`.
+Only this registration enables the device policy; other client registrations and
+the global browser TTLs remain unchanged. New consent creates an independent
+device grant with a 30-day inactivity deadline. Desktop encrypts its rotating
+refresh credential using the OS credential store, then uses it on demand to
+restore short-lived IAM cookies through one-use web-session tickets. Background
+cookie checks do not renew the device grant. Device logout revokes the device
+without deleting the browser's upstream SSO session.
 
 The private identity API uses the service `IDENTITY_API_TOKEN` bearer credential:
 

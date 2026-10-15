@@ -50,18 +50,19 @@ var (
 )
 
 type Service struct {
-	cfg           config.Config
-	sessions      session.Store
-	transactions  transactionRepository
-	zitadel       zitadelSessionClient
-	oidcMu        sync.Mutex
-	oidcHTTP      *http.Client
-	oauth         oauth2.Config
-	verifier      *oidc.IDTokenVerifier
-	providerHTTP  *http.Client
-	feishuURLs    feishuEndpoints
-	logger        *slog.Logger
-	roleRefresher platformRoleRefresher
+	deviceSessions session.DeviceSessions
+	cfg            config.Config
+	sessions       session.Store
+	transactions   transactionRepository
+	zitadel        zitadelSessionClient
+	oidcMu         sync.Mutex
+	oidcHTTP       *http.Client
+	oauth          oauth2.Config
+	verifier       *oidc.IDTokenVerifier
+	providerHTTP   *http.Client
+	feishuURLs     feishuEndpoints
+	logger         *slog.Logger
+	roleRefresher  platformRoleRefresher
 }
 
 type platformRoleRefresher interface {
@@ -70,6 +71,11 @@ type platformRoleRefresher interface {
 
 func (s *Service) WithPlatformRoleRefresher(refresher platformRoleRefresher) *Service {
 	s.roleRefresher = refresher
+	return s
+}
+
+func (s *Service) WithDeviceSessions(devices session.DeviceSessions) *Service {
+	s.deviceSessions = devices
 	return s
 }
 
@@ -1483,6 +1489,10 @@ func (s *Service) redirectOIDCResult(response http.ResponseWriter, request *http
 func (s *Service) Session(response http.ResponseWriter, request *http.Request) {
 	value, _, err := s.currentSession(request)
 	if err != nil {
+		if errors.Is(err, session.ErrDeviceSessionUnavailable) {
+			writeJSON(response, http.StatusServiceUnavailable, map[string]string{"error": "session_unavailable"})
+			return
+		}
 		writeJSON(response, http.StatusUnauthorized, map[string]any{"authenticated": false})
 		return
 	}
@@ -1846,9 +1856,17 @@ func (s *Service) Logout(response http.ResponseWriter, request *http.Request) {
 	}
 	value, sessionID, err := s.currentSession(request)
 	if err == nil {
+		if value.CredentialKind == session.CredentialKindDeviceSession {
+			if err := s.deviceSessions.RevokeDeviceSession(request.Context(), value); err != nil {
+				writeJSON(response, http.StatusServiceUnavailable, map[string]string{"error": "session_unavailable"})
+				return
+			}
+		}
 		_ = s.sessions.Revoke(request.Context(), sessionID, time.Now().UTC())
-		if err := s.zitadel.DeleteSession(request.Context(), value.UpstreamSessionID, value.UpstreamSessionToken); err != nil {
-			s.logger.Warn("delete upstream session", "error", err)
+		if value.CredentialKind != session.CredentialKindDeviceSession {
+			if err := s.zitadel.DeleteSession(request.Context(), value.UpstreamSessionID, value.UpstreamSessionToken); err != nil {
+				s.logger.Warn("delete upstream session", "error", err)
+			}
 		}
 	}
 	s.setSessionCookie(response, "", -1)
@@ -1863,6 +1881,22 @@ func (s *Service) currentSession(request *http.Request) (session.Session, string
 	value, err := s.sessions.Get(request.Context(), cookie.Value)
 	if err != nil {
 		return session.Session{}, "", err
+	}
+	if value.CredentialKind == session.CredentialKindDeviceGrant {
+		return session.Session{}, "", session.ErrNotFound
+	}
+	if value.CredentialKind == session.CredentialKindDeviceSession {
+		if s.deviceSessions == nil {
+			return session.Session{}, "", session.ErrNotFound
+		}
+		value, err = s.deviceSessions.ResolveDeviceSession(request.Context(), value, request.Host)
+		if err != nil {
+			if errors.Is(err, session.ErrNotFound) {
+				return session.Session{}, "", err
+			}
+			return session.Session{}, "", fmt.Errorf("%w: %w", session.ErrDeviceSessionUnavailable, err)
+		}
+		return value, cookie.Value, nil
 	}
 	now := time.Now().UTC()
 	if s.roleRefresher != nil {

@@ -395,3 +395,43 @@ func TestOAuthClientsJSONSupportsIndependentNativeApps(t *testing.T) {
 		t.Fatalf("expected duplicate client error, got %v", err)
 	}
 }
+
+func TestDeviceSessionPolicyIsExplicitAndValidatedPerClient(t *testing.T) {
+	raw := `[{"clientId":"native-reader","scopes":["web:session","offline_access"],"audience":"reader","webAppUrl":"https://reader.example","requiredEntitlements":["reader:access"],"sessionPolicy":{"type":"device","idleTimeoutSeconds":2592000}},{"clientId":"existing","scopes":["web:session"],"audience":"existing","requiredEntitlements":["existing:access"]}]`
+	clients, err := parseOAuthClients(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := oauthBaseConfig()
+	cfg.OAuthEnabled = true
+	cfg.OAuthIssuer = "https://shiguanglab.com"
+	cfg.OAuthLoginURL = "https://shiguanglab.com/login"
+	cfg.OAuthClients = clients
+	cfg.OAuthAccessTokenTTL = 15 * time.Minute
+	cfg.OAuthRefreshTokenTTL = 30 * 24 * time.Hour
+	cfg.OAuthCodeTTL = time.Minute
+	cfg.OAuthConsentTTL = 10 * time.Minute
+	cfg.OAuthRedisKeyPrefix = "auth:oauth:"
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if clients[0].SessionPolicy.IdleTTL() != 30*24*time.Hour || clients[1].SessionPolicy != nil {
+		t.Fatal("policy was not isolated to configured client")
+	}
+	for _, seconds := range []int64{0, -1, 90*24*60*60 + 1} {
+		clients[0].SessionPolicy.IdleTimeoutSeconds = seconds
+		if err := cfg.Validate(); err == nil {
+			t.Fatal("unsafe device expiry accepted")
+		}
+	}
+	clients[0].SessionPolicy.IdleTimeoutSeconds = 2592000
+	clients[0].SessionPolicy.Type = "unknown"
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("unknown policy accepted")
+	}
+	clients[0].SessionPolicy.Type = "device"
+	clients[0].Scopes = []string{"web:session"}
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("device policy without offline_access accepted")
+	}
+}

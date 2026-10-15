@@ -78,10 +78,67 @@ func (s *RedisStore) Put(ctx context.Context, id string, value Session) error {
 	if err != nil {
 		return fmt.Errorf("encrypt redis session: %w", err)
 	}
-	if err := s.client.Set(ctx, s.key(id), body, s.absoluteTTL).Err(); err != nil {
+	ttl := s.absoluteTTL
+	if value.CredentialKind == CredentialKindDeviceGrant || value.CredentialKind == CredentialKindDeviceSession {
+		ttl = time.Until(value.CredentialExpiresAt)
+		if ttl <= 0 {
+			return ErrNotFound
+		}
+	}
+	if err := s.client.Set(ctx, s.key(id), body, ttl).Err(); err != nil {
 		return fmt.Errorf("put session in redis: %w", err)
 	}
 	return nil
+}
+
+func (s *RedisStore) TouchDeviceGrant(ctx context.Context, id, clientID string, now time.Time, ttl time.Duration) (Session, error) {
+	key := s.key(id)
+	var updated Session
+	for range 3 {
+		err := s.client.Watch(ctx, func(tx *redis.Tx) error {
+			body, err := tx.Get(ctx, key).Bytes()
+			if errors.Is(err, redis.Nil) {
+				return ErrNotFound
+			}
+			if err != nil {
+				return err
+			}
+			plaintext, err := s.codec.Open(body, key)
+			if err != nil {
+				return err
+			}
+			var value Session
+			if err := json.Unmarshal(plaintext, &value); err != nil {
+				return err
+			}
+			updated, err = touchDevice(value, clientID, now, ttl)
+			if err != nil {
+				return err
+			}
+			body, err = json.Marshal(updated)
+			if err != nil {
+				return err
+			}
+			body, err = s.codec.Seal(body, key)
+			if err != nil {
+				return err
+			}
+			remaining := time.Until(updated.CredentialExpiresAt)
+			if remaining <= 0 {
+				return ErrNotFound
+			}
+			_, err = tx.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
+				pipe.Set(ctx, key, body, remaining)
+				return nil
+			})
+			return err
+		}, key)
+		if errors.Is(err, redis.TxFailedErr) {
+			continue
+		}
+		return updated, err
+	}
+	return Session{}, errors.New("device grant update conflicted repeatedly")
 }
 
 func (s *RedisStore) UpdatePlatformRoles(ctx context.Context, id, subject string, roles []string, refreshedAt time.Time) (Session, error) {

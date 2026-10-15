@@ -173,6 +173,24 @@ with its in-memory PKCE verifier. Tokens and session tickets stay outside the
 browser callback page. HTTP loopback registrations remain available for clients
 that use local listeners.
 
+OAuth clients may explicitly opt in to independent device login with
+`"sessionPolicy":{"type":"device","idleTimeoutSeconds":2592000}` and scopes
+`web:session` and `offline_access`. The policy requires `webAppUrl`; the duration
+is positive and at most 90 days. New consent creates an encrypted device grant
+with its own inactivity deadline. Browser expiry and logout do not revoke this
+independent grant. Refreshing checks the current registered policy and account
+state and rotates the refresh credential. Native clients send `user_activity=true`
+only for foreground use; only these refreshes move the inactivity deadline.
+Background refreshes keep their remaining grant lifetime and may restore short
+cookies for ongoing work without keeping the device login alive indefinitely.
+Web-session tickets create short-lived cookies bounded by the access-token TTL.
+These cookies work only on the registered product host and cannot authorize the
+Website or another OAuth consent. Cookie checks never extend device inactivity.
+Device logout, token revocation and detected token replay revoke the grant and
+invalidate its cookies. Clients without the policy and already-issued browser
+credentials retain their existing lifetime. Register each device client through
+configuration; the authentication implementation contains no product-ID branches.
+
 Browser sessions retain the entitlement snapshot from sign-in. If an OAuth
 authorization requires an entitlement absent from that snapshot but granted by
 the current `DEFAULT_ENTITLEMENTS`, the browser returns to login and resumes the

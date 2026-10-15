@@ -175,7 +175,12 @@ func (h *Handler) WebSession(response http.ResponseWriter, request *http.Request
 		h.renderError(response, http.StatusBadRequest, "登录链接无效或已过期，请返回应用重试。")
 		return
 	}
-	http.SetCookie(response, &http.Cookie{Name: h.service.cookieName, Value: result.SessionCredential, Path: "/", Domain: h.service.cookieDomain, MaxAge: int(h.service.absoluteTTL.Seconds()), Secure: strings.HasPrefix(h.service.issuer, "https://"), HttpOnly: true, SameSite: http.SameSiteLaxMode})
+	value, err := h.service.sessions.Get(request.Context(), result.SessionCredential)
+	if err != nil {
+		h.renderError(response, http.StatusServiceUnavailable, "登录服务暂时不可用，请稍后重试。")
+		return
+	}
+	http.SetCookie(response, &http.Cookie{Name: h.service.cookieName, Value: result.SessionCredential, Path: "/", Domain: h.service.cookieDomain, MaxAge: h.service.webSessionMaxAge(value), Secure: strings.HasPrefix(h.service.issuer, "https://"), HttpOnly: true, SameSite: http.SameSiteLaxMode})
 	http.Redirect(response, request, result.ReturnTo, http.StatusFound)
 }
 
@@ -279,6 +284,7 @@ func (h *Handler) Token(response http.ResponseWriter, request *http.Request) {
 			request.Context(),
 			request.PostForm.Get("refresh_token"),
 			request.PostForm.Get("client_id"),
+			request.PostForm.Get("user_activity") == "true",
 		)
 		if err != nil {
 			h.respondTokenFailure(response, err)

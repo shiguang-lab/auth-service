@@ -224,6 +224,21 @@ func (s *RedisStore) PutRefresh(ctx context.Context, value RefreshToken, ttl tim
 // ConsumeRefresh redeems a refresh token exactly once. The single-use marker is
 // written with SET NX, so two concurrent redemptions cannot both succeed: the
 // loser is treated as a replay and the family is destroyed.
+func (s *RedisStore) Refresh(ctx context.Context, tokenHash string) (RefreshToken, error) {
+	raw, err := s.client.Get(ctx, s.refreshKey(tokenHash)).Result()
+	if errors.Is(err, redis.Nil) {
+		return RefreshToken{}, ErrRefreshInvalid
+	}
+	if err != nil {
+		return RefreshToken{}, err
+	}
+	var value RefreshToken
+	if err := json.Unmarshal([]byte(raw), &value); err != nil {
+		return RefreshToken{}, err
+	}
+	return value, nil
+}
+
 func (s *RedisStore) ConsumeRefresh(ctx context.Context, tokenHash string, now time.Time) (RefreshToken, error) {
 	raw, err := s.client.Get(ctx, s.refreshKey(tokenHash)).Result()
 	if errors.Is(err, redis.Nil) {
@@ -240,7 +255,7 @@ func (s *RedisStore) ConsumeRefresh(ctx context.Context, tokenHash string, now t
 		if err := s.RevokeFamily(ctx, value.FamilyID); err != nil {
 			return RefreshToken{}, err
 		}
-		return RefreshToken{}, ErrRefreshReused
+		return value, ErrRefreshReused
 	}
 	ttl, err := s.client.TTL(ctx, s.refreshKey(tokenHash)).Result()
 	if err != nil {
@@ -257,7 +272,7 @@ func (s *RedisStore) ConsumeRefresh(ctx context.Context, tokenHash string, now t
 		if err := s.RevokeFamily(ctx, value.FamilyID); err != nil {
 			return RefreshToken{}, err
 		}
-		return RefreshToken{}, ErrRefreshReused
+		return value, ErrRefreshReused
 	}
 	value.UsedAt = now
 	return value, nil

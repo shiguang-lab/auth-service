@@ -3,6 +3,7 @@ package session
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"testing"
 	"time"
 )
@@ -44,5 +45,41 @@ func TestUpdatePlatformRolesPreservesConcurrentSessionState(t *testing.T) {
 	}
 	if len(updated.PlatformRoles) != 1 || updated.PlatformRoles[0] != "platform:points-auditor" {
 		t.Fatalf("platform roles = %#v", updated.PlatformRoles)
+	}
+}
+
+func TestDeviceTouchPreservesStateAndCannotReviveRevokedOrExpiredGrants(t *testing.T) {
+	ctx := context.Background()
+	store := NewMemoryStore()
+	now := time.Now().UTC()
+	value := Session{CredentialKind: CredentialKindDeviceGrant, DeviceClientID: "native-reader", Subject: "user", OrganizationID: "org", PlatformRoles: []string{"admin"}, LastSeenAt: now, CredentialExpiresAt: now.Add(30 * 24 * time.Hour)}
+	if err := store.Put(ctx, "grant", value); err != nil {
+		t.Fatal(err)
+	}
+	touched, err := store.TouchDeviceGrant(ctx, "grant", "native-reader", now.Add(29*24*time.Hour), 30*24*time.Hour)
+	if err != nil || touched.OrganizationID != "org" || len(touched.PlatformRoles) != 1 || !touched.CredentialExpiresAt.Equal(now.Add(59*24*time.Hour)) {
+		t.Fatalf("invalid touch: %#v %v", touched, err)
+	}
+	if _, err := store.TouchDeviceGrant(ctx, "grant", "other-client", now.Add(29*24*time.Hour), 30*24*time.Hour); !errors.Is(err, ErrNotFound) {
+		t.Fatal("cross-client touch accepted")
+	}
+	if err := store.Revoke(ctx, "grant", now.Add(29*24*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.TouchDeviceGrant(ctx, "grant", "native-reader", now.Add(29*24*time.Hour), 30*24*time.Hour); !errors.Is(err, ErrNotFound) {
+		t.Fatal("revoked grant revived")
+	}
+	if err := store.Put(ctx, "expired", value); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.TouchDeviceGrant(ctx, "expired", "native-reader", value.CredentialExpiresAt, 30*24*time.Hour); !errors.Is(err, ErrNotFound) {
+		t.Fatal("expired grant revived")
+	}
+	value.CredentialKind = ""
+	if err := store.Put(ctx, "browser", value); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.TouchDeviceGrant(ctx, "browser", "native-reader", now, 30*24*time.Hour); !errors.Is(err, ErrNotFound) {
+		t.Fatal("browser upgraded through touch")
 	}
 }

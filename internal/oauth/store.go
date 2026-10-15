@@ -39,8 +39,9 @@ type DeviceAuthorization struct {
 }
 
 type SessionBinding struct {
-	SessionCredential string `json:"session_credential"`
-	ClientID          string `json:"client_id"`
+	DeviceGrantCredential string `json:"device_grant_credential,omitempty"`
+	SessionCredential     string `json:"session_credential"`
+	ClientID              string `json:"client_id"`
 }
 
 type WebSessionTicket struct {
@@ -87,16 +88,17 @@ type PendingAuthorization struct {
 
 // RefreshToken is one link in a rotating refresh token chain.
 type RefreshToken struct {
-	TokenHash         string    `json:"token_hash"`
-	FamilyID          string    `json:"family_id"`
-	ClientID          string    `json:"client_id"`
-	Subject           string    `json:"subject"`
-	SessionID         string    `json:"session_id"`
-	SessionCredential string    `json:"session_credential"`
-	Scope             []string  `json:"scope"`
-	Generation        int       `json:"generation"`
-	CreatedAt         time.Time `json:"created_at"`
-	UsedAt            time.Time `json:"used_at,omitempty"`
+	DeviceGrantCredential string    `json:"device_grant_credential,omitempty"`
+	TokenHash             string    `json:"token_hash"`
+	FamilyID              string    `json:"family_id"`
+	ClientID              string    `json:"client_id"`
+	Subject               string    `json:"subject"`
+	SessionID             string    `json:"session_id"`
+	SessionCredential     string    `json:"session_credential"`
+	Scope                 []string  `json:"scope"`
+	Generation            int       `json:"generation"`
+	CreatedAt             time.Time `json:"created_at"`
+	UsedAt                time.Time `json:"used_at,omitempty"`
 }
 
 // Store holds the short-lived artifacts of the authorization code flow.
@@ -125,6 +127,7 @@ type Store interface {
 	TakeWebTicket(ctx context.Context, ticket string) (WebSessionTicket, error)
 
 	PutRefresh(ctx context.Context, value RefreshToken, ttl time.Duration) error
+	Refresh(ctx context.Context, tokenHash string) (RefreshToken, error)
 	ConsumeRefresh(ctx context.Context, tokenHash string, now time.Time) (RefreshToken, error)
 	RevokeRefresh(ctx context.Context, tokenHash string) error
 	RevokeFamily(ctx context.Context, familyID string) error
@@ -156,6 +159,7 @@ type deviceEntry struct {
 // is configured and is safe for a single replica; multi-replica deployments
 // must use RedisStore so codes and refresh chains are shared.
 type MemoryStore struct {
+	now         func() time.Time
 	mu          sync.Mutex
 	codes       map[string]codeEntry
 	pending     map[string]pendingEntry
@@ -180,6 +184,7 @@ type ticketEntry struct {
 
 func NewMemoryStore() *MemoryStore {
 	return &MemoryStore{
+		now:         time.Now,
 		codes:       make(map[string]codeEntry),
 		pending:     make(map[string]pendingEntry),
 		refresh:     make(map[string]refreshEntry),
@@ -193,19 +198,19 @@ func NewMemoryStore() *MemoryStore {
 }
 
 func (s *MemoryStore) PutAccessBinding(_ context.Context, hash string, value SessionBinding, ttl time.Duration) error {
-	if hash == "" || value.SessionCredential == "" {
+	if hash == "" || (value.SessionCredential == "" && value.DeviceGrantCredential == "") {
 		return errors.New("access binding is incomplete")
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.bindings[hash] = bindingEntry{value, time.Now().Add(ttl)}
+	s.bindings[hash] = bindingEntry{value, s.now().Add(ttl)}
 	return nil
 }
 func (s *MemoryStore) AccessBinding(_ context.Context, hash string) (SessionBinding, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	entry, ok := s.bindings[hash]
-	if !ok || !time.Now().Before(entry.expiresAt) {
+	if !ok || !s.now().Before(entry.expiresAt) {
 		return SessionBinding{}, ErrInvalidGrant
 	}
 	return entry.value, nil
@@ -216,7 +221,7 @@ func (s *MemoryStore) PutWebTicket(_ context.Context, ticket string, value WebSe
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.tickets[ticket] = ticketEntry{value, time.Now().Add(ttl)}
+	s.tickets[ticket] = ticketEntry{value, s.now().Add(ttl)}
 	return nil
 }
 func (s *MemoryStore) TakeWebTicket(_ context.Context, ticket string) (WebSessionTicket, error) {
@@ -227,7 +232,7 @@ func (s *MemoryStore) TakeWebTicket(_ context.Context, ticket string) (WebSessio
 		return WebSessionTicket{}, ErrInvalidGrant
 	}
 	delete(s.tickets, ticket)
-	if !time.Now().Before(entry.expiresAt) {
+	if !s.now().Before(entry.expiresAt) {
 		return WebSessionTicket{}, ErrInvalidGrant
 	}
 	return entry.value, nil
@@ -239,7 +244,7 @@ func (s *MemoryStore) PutDevice(_ context.Context, value DeviceAuthorization, tt
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	now := time.Now()
+	now := s.now()
 	s.sweepLocked(now)
 	if _, exists := s.deviceUsers[value.UserCode]; exists {
 		return errors.New("user code already exists")
@@ -253,7 +258,7 @@ func (s *MemoryStore) Device(_ context.Context, code string) (DeviceAuthorizatio
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	entry, ok := s.devices[code]
-	if !ok || !time.Now().Before(entry.expiresAt) {
+	if !ok || !s.now().Before(entry.expiresAt) {
 		return DeviceAuthorization{}, ErrDeviceNotFound
 	}
 	return cloneDevice(entry.value), nil
@@ -267,7 +272,7 @@ func (s *MemoryStore) DeviceByUserCode(ctx context.Context, userCode string) (De
 		return DeviceAuthorization{}, ErrDeviceNotFound
 	}
 	entry, ok := s.devices[code]
-	if !ok || !time.Now().Before(entry.expiresAt) {
+	if !ok || !s.now().Before(entry.expiresAt) {
 		return DeviceAuthorization{}, ErrDeviceNotFound
 	}
 	return cloneDevice(entry.value), nil
@@ -277,7 +282,7 @@ func (s *MemoryStore) UpdateDevice(_ context.Context, value DeviceAuthorization)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	entry, ok := s.devices[value.DeviceCode]
-	if !ok || !time.Now().Before(entry.expiresAt) {
+	if !ok || !s.now().Before(entry.expiresAt) {
 		return ErrDeviceNotFound
 	}
 	if entry.value.Approved || entry.value.Denied {
@@ -297,7 +302,7 @@ func (s *MemoryStore) TakeDevice(_ context.Context, code string) (DeviceAuthoriz
 	}
 	delete(s.devices, code)
 	delete(s.deviceUsers, entry.value.UserCode)
-	if !time.Now().Before(entry.expiresAt) {
+	if !s.now().Before(entry.expiresAt) {
 		return DeviceAuthorization{}, ErrDeviceNotFound
 	}
 	return cloneDevice(entry.value), nil
@@ -309,7 +314,7 @@ func (s *MemoryStore) PutCode(_ context.Context, code string, value Authorizatio
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	now := time.Now()
+	now := s.now()
 	s.sweepLocked(now)
 	s.codes[code] = codeEntry{value: cloneCode(value), expiresAt: now.Add(ttl)}
 	return nil
@@ -323,7 +328,7 @@ func (s *MemoryStore) TakeCode(_ context.Context, code string) (AuthorizationCod
 		return AuthorizationCode{}, ErrCodeNotFound
 	}
 	delete(s.codes, code)
-	if !time.Now().Before(entry.expiresAt) {
+	if !s.now().Before(entry.expiresAt) {
 		return AuthorizationCode{}, ErrCodeNotFound
 	}
 	return cloneCode(entry.value), nil
@@ -335,7 +340,7 @@ func (s *MemoryStore) PutPending(_ context.Context, id string, value PendingAuth
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	now := time.Now()
+	now := s.now()
 	s.sweepLocked(now)
 	s.pending[id] = pendingEntry{value: clonePending(value), expiresAt: now.Add(ttl)}
 	return nil
@@ -348,7 +353,7 @@ func (s *MemoryStore) Pending(_ context.Context, id string) (PendingAuthorizatio
 	if !ok {
 		return PendingAuthorization{}, ErrPendingNotFound
 	}
-	if !time.Now().Before(entry.expiresAt) {
+	if !s.now().Before(entry.expiresAt) {
 		return PendingAuthorization{}, ErrPendingNotFound
 	}
 	return clonePending(entry.value), nil
@@ -362,7 +367,7 @@ func (s *MemoryStore) TakePending(_ context.Context, id string) (PendingAuthoriz
 		return PendingAuthorization{}, ErrPendingNotFound
 	}
 	delete(s.pending, id)
-	if !time.Now().Before(entry.expiresAt) {
+	if !s.now().Before(entry.expiresAt) {
 		return PendingAuthorization{}, ErrPendingNotFound
 	}
 	return clonePending(entry.value), nil
@@ -374,7 +379,7 @@ func (s *MemoryStore) PutRefresh(_ context.Context, value RefreshToken, ttl time
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	now := time.Now()
+	now := s.now()
 	s.sweepLocked(now)
 	s.refresh[value.TokenHash] = refreshEntry{value: cloneRefresh(value), expiresAt: now.Add(ttl)}
 	if s.families[value.FamilyID] == nil {
@@ -382,6 +387,16 @@ func (s *MemoryStore) PutRefresh(_ context.Context, value RefreshToken, ttl time
 	}
 	s.families[value.FamilyID][value.TokenHash] = struct{}{}
 	return nil
+}
+
+func (s *MemoryStore) Refresh(_ context.Context, tokenHash string) (RefreshToken, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entry, ok := s.refresh[tokenHash]
+	if !ok || !s.now().Before(entry.expiresAt) {
+		return RefreshToken{}, ErrRefreshInvalid
+	}
+	return cloneRefresh(entry.value), nil
 }
 
 func (s *MemoryStore) ConsumeRefresh(_ context.Context, tokenHash string, now time.Time) (RefreshToken, error) {
@@ -395,7 +410,7 @@ func (s *MemoryStore) ConsumeRefresh(_ context.Context, tokenHash string, now ti
 		// The token was already redeemed. Assume exfiltration and destroy the
 		// whole family, per RFC 6749 §10.4.
 		s.revokeFamilyLocked(entry.value.FamilyID)
-		return RefreshToken{}, ErrRefreshReused
+		return cloneRefresh(entry.value), ErrRefreshReused
 	}
 	entry.value.UsedAt = now
 	s.refresh[tokenHash] = entry

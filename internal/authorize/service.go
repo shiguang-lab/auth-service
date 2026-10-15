@@ -37,6 +37,7 @@ type Response struct {
 }
 
 type Service struct {
+	deviceSessions    session.DeviceSessions
 	store             session.Store
 	signer            *identity.Signer
 	sessionCookieName string
@@ -63,6 +64,11 @@ func NewService(store session.Store, signer *identity.Signer, cookieName string,
 
 func (s *Service) WithPlatformRoleRefresher(refresher platformRoleRefresher) *Service {
 	s.roleRefresher = refresher
+	return s
+}
+
+func (s *Service) WithDeviceSessions(devices session.DeviceSessions) *Service {
+	s.deviceSessions = devices
 	return s
 }
 
@@ -106,6 +112,21 @@ func (s *Service) decideCredential(ctx context.Context, credential string, reque
 	}
 	if broker != (value.CredentialKind == session.CredentialKindLocalBroker) {
 		return Response{Allow: false, Status: 401, Reason: credentialReason(broker, "invalid")}
+	}
+	if value.CredentialKind == session.CredentialKindDeviceGrant {
+		return Response{Allow: false, Status: 401, Reason: "session_invalid"}
+	}
+	if value.CredentialKind == session.CredentialKindDeviceSession {
+		if s.deviceSessions == nil {
+			return Response{Allow: false, Status: 401, Reason: "session_invalid"}
+		}
+		value, err = s.deviceSessions.ResolveDeviceSession(ctx, value, request.Host)
+		if err != nil {
+			if errors.Is(err, session.ErrNotFound) {
+				return Response{Allow: false, Status: 401, Reason: "session_invalid"}
+			}
+			return Response{Allow: false, Status: 503, Reason: "session_store_unavailable"}
+		}
 	}
 	now := s.now()
 	if !value.RevokedAt.IsZero() {

@@ -11,6 +11,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/shiguanglab/auth-service/internal/session"
 )
 
 var (
@@ -25,15 +27,16 @@ type LocalBrokerProductPolicy struct {
 }
 
 type OAuthClientPolicy struct {
-	ClientID             string   `json:"clientId"`
-	Name                 string   `json:"name"`
-	RedirectURIs         []string `json:"redirectUris"`
-	Scopes               []string `json:"scopes"`
-	Audience             string   `json:"audience"`
-	WebAppURL            string   `json:"webAppUrl"`
-	LogoURL              string   `json:"logoUrl"`
-	AppCallbackURL       string   `json:"appCallbackUrl"`
-	RequiredEntitlements []string `json:"requiredEntitlements"`
+	SessionPolicy        *session.Policy `json:"sessionPolicy,omitempty"`
+	ClientID             string          `json:"clientId"`
+	Name                 string          `json:"name"`
+	RedirectURIs         []string        `json:"redirectUris"`
+	Scopes               []string        `json:"scopes"`
+	Audience             string          `json:"audience"`
+	WebAppURL            string          `json:"webAppUrl"`
+	LogoURL              string          `json:"logoUrl"`
+	AppCallbackURL       string          `json:"appCallbackUrl"`
+	RequiredEntitlements []string        `json:"requiredEntitlements"`
 }
 
 type Config struct {
@@ -274,6 +277,14 @@ func (c Config) validateOAuth() error {
 			return fmt.Errorf("duplicate OAuth client %q", client.ClientID)
 		}
 		seenClients[client.ClientID] = struct{}{}
+		if client.SessionPolicy != nil {
+			if err := client.SessionPolicy.Validate(); err != nil {
+				return fmt.Errorf("OAuth client %q: %w", client.ClientID, err)
+			}
+			if client.WebAppURL == "" || !contains(client.Scopes, "offline_access") || !contains(client.Scopes, "web:session") {
+				return fmt.Errorf("OAuth client %q device sessionPolicy requires webAppUrl, offline_access and web:session", client.ClientID)
+			}
+		}
 		if client.Audience == "" {
 			return fmt.Errorf("OAuth client %q audience is required", client.ClientID)
 		}

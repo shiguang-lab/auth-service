@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/shiguanglab/auth-service/internal/session"
 )
 
 // Client types. Only public clients (no client_secret) are supported: the
@@ -30,14 +32,15 @@ const redirectPath = "/callback"
 // Website callback path. HTTP loopback templates may omit a port so native
 // clients can bind an ephemeral listener as required by RFC 8252 §7.3.
 type ClientPolicy struct {
-	ClientID     string
-	Name         string
-	ClientType   string
-	RedirectURIs []string
-	Scopes       []string
-	Audience     string
-	AccessTTL    time.Duration
-	RefreshTTL   time.Duration
+	SessionPolicy *session.Policy
+	ClientID      string
+	Name          string
+	ClientType    string
+	RedirectURIs  []string
+	Scopes        []string
+	Audience      string
+	AccessTTL     time.Duration
+	RefreshTTL    time.Duration
 	// RequiredEntitlements must all be present before this client can be approved.
 	RequiredEntitlements []string
 	// WebAppURL is the only origin this client may target during a web-session handoff.
@@ -99,6 +102,15 @@ func NewRegistry(policies []ClientPolicy) (*Registry, error) {
 		}
 		if policy.RefreshTTL <= 0 {
 			return nil, fmt.Errorf("oauth client %q: refresh token TTL must be positive", policy.ClientID)
+		}
+		if policy.SessionPolicy != nil {
+			if err := policy.SessionPolicy.Validate(); err != nil {
+				return nil, err
+			}
+			base, err := url.Parse(policy.WebAppURL)
+			if err != nil || base.Host == "" || base.User != nil || (base.Scheme != "https" && base.Scheme != "http") || !subsetOf([]string{ScopeOfflineAccess, ScopeWebSession}, policy.Scopes) {
+				return nil, errors.New("device sessionPolicy requires webAppUrl, offline_access and web:session")
+			}
 		}
 		for _, candidate := range policy.RedirectURIs {
 			target, err := parseRedirectTemplate(candidate)

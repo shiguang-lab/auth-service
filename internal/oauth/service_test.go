@@ -94,6 +94,7 @@ func newHarness(t *testing.T) *harness {
 	}
 	h := &harness{service: service, sessions: sessions, oauthStore: oauthStore, now: time.Now()}
 	service.now = h.clock
+	oauthStore.now = h.clock
 	return h
 }
 
@@ -565,7 +566,7 @@ func TestRefreshRotatesAndDetectsReplay(t *testing.T) {
 	h.seedSession(t, "sess-1", testSubject, []string{testEntitle})
 	first := h.issueTokens(t)
 
-	second, err := h.service.Refresh(context.Background(), first.RefreshToken, testClientID)
+	second, err := h.service.Refresh(context.Background(), first.RefreshToken, testClientID, true)
 	if err != nil {
 		t.Fatalf("refresh: %v", err)
 	}
@@ -578,10 +579,10 @@ func TestRefreshRotatesAndDetectsReplay(t *testing.T) {
 
 	// Replaying the consumed token is treated as compromise: the whole family
 	// dies, including the token issued a moment ago.
-	if _, err := h.service.Refresh(context.Background(), first.RefreshToken, testClientID); !errors.Is(err, ErrInvalidGrant) {
+	if _, err := h.service.Refresh(context.Background(), first.RefreshToken, testClientID, true); !errors.Is(err, ErrInvalidGrant) {
 		t.Fatalf("expected invalid_grant on replay, got %v", err)
 	}
-	if _, err := h.service.Refresh(context.Background(), second.RefreshToken, testClientID); !errors.Is(err, ErrInvalidGrant) {
+	if _, err := h.service.Refresh(context.Background(), second.RefreshToken, testClientID, true); !errors.Is(err, ErrInvalidGrant) {
 		t.Fatalf("the family must be revoked after a replay, got %v", err)
 	}
 }
@@ -594,7 +595,7 @@ func TestRefreshRejectedWhenSessionRevoked(t *testing.T) {
 	if err := h.sessions.Revoke(context.Background(), "sess-1", h.clock()); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := h.service.Refresh(context.Background(), tokens.RefreshToken, testClientID); !errors.Is(err, ErrInvalidGrant) {
+	if _, err := h.service.Refresh(context.Background(), tokens.RefreshToken, testClientID, true); !errors.Is(err, ErrInvalidGrant) {
 		t.Fatalf("expected invalid_grant, got %v", err)
 	}
 }
@@ -604,11 +605,11 @@ func TestRefreshRejectedForWrongClient(t *testing.T) {
 	h.seedSession(t, "sess-1", testSubject, []string{testEntitle})
 	tokens := h.issueTokens(t)
 
-	if _, err := h.service.Refresh(context.Background(), tokens.RefreshToken, "other-client"); !errors.Is(err, ErrInvalidGrant) {
+	if _, err := h.service.Refresh(context.Background(), tokens.RefreshToken, "other-client", true); !errors.Is(err, ErrInvalidGrant) {
 		t.Fatalf("expected invalid_grant, got %v", err)
 	}
 	// The family is destroyed on a cross-client presentation.
-	if _, err := h.service.Refresh(context.Background(), tokens.RefreshToken, testClientID); !errors.Is(err, ErrInvalidGrant) {
+	if _, err := h.service.Refresh(context.Background(), tokens.RefreshToken, testClientID, true); !errors.Is(err, ErrInvalidGrant) {
 		t.Fatalf("family should be revoked, got %v", err)
 	}
 }
@@ -621,7 +622,7 @@ func TestRevokeDestroysFamily(t *testing.T) {
 	if err := h.service.Revoke(context.Background(), tokens.RefreshToken); err != nil {
 		t.Fatalf("revoke: %v", err)
 	}
-	if _, err := h.service.Refresh(context.Background(), tokens.RefreshToken, testClientID); !errors.Is(err, ErrInvalidGrant) {
+	if _, err := h.service.Refresh(context.Background(), tokens.RefreshToken, testClientID, true); !errors.Is(err, ErrInvalidGrant) {
 		t.Fatalf("expected invalid_grant after revocation, got %v", err)
 	}
 }

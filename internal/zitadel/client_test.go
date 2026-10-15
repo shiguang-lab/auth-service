@@ -3,11 +3,44 @@ package zitadel
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"testing"
 )
+
+func TestPasswordPolicyUsesRegistrationOrganization(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		if request.Method != http.MethodGet || request.URL.Path != "/management/v1/policies/password/complexity" || request.Header.Get("x-zitadel-orgid") != "registration-org" || request.Header.Get("Authorization") != "Bearer registration-pat" {
+			t.Errorf("unexpected policy request: %s %s", request.Method, request.URL)
+		}
+		_, _ = response.Write([]byte(`{"policy":{"minLength":"12","hasUppercase":true,"hasLowercase":true,"hasNumber":true,"hasSymbol":true}}`))
+	}))
+	defer server.Close()
+	client := &Client{baseURL: server.URL, http: server.Client(), registrationPAT: "registration-pat", organizationID: "registration-org"}
+	policy, err := client.GetPasswordPolicy(context.Background())
+	if err != nil || policy.MinLength != 12 || !policy.HasSymbol || !policy.HasLowercase || !policy.HasUppercase || !policy.HasNumber {
+		t.Fatalf("policy=%#v err=%v", policy, err)
+	}
+}
+
+func TestCreateUserPreservesValidationMessage(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		if request.Header.Get("Accept-Language") != "zh-CN" {
+			t.Errorf("validation errors should use the Website language")
+		}
+		response.WriteHeader(http.StatusBadRequest)
+		_, _ = response.Write([]byte(`{"code":3,"message":"密码必须包含符号 (COMMA-ZDLwA)"}`))
+	}))
+	defer server.Close()
+	client := &Client{baseURL: server.URL, http: server.Client()}
+	_, err := client.CreateHumanUser(context.Background(), "alice", "alice@example.com", "Password123")
+	var apiError *APIError
+	if !errors.As(err, &apiError) || apiError.StatusCode != http.StatusBadRequest || apiError.Message != "密码必须包含符号 (COMMA-ZDLwA)" {
+		t.Fatalf("validation error=%v", err)
+	}
+}
 
 func TestSearchUsersUsesSchemaSpecificQueryBodies(t *testing.T) {
 	var bodies []map[string]any

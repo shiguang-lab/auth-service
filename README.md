@@ -116,6 +116,8 @@ production startup keeps the IAM writer nil and fail-closed.
 | `GET` | `/api/auth/providers/feishu/userinfo` | Gateway token; Feishu user-info normalization |
 | `GET` | `/api/auth/register/provider` | Gateway token; starts Website-owned federated registration |
 | `POST` | `/api/auth/login/context` | Gateway token + Origin |
+| `POST` | `/api/auth/register/context` | Gateway token + Origin |
+| `POST` | `/api/auth/register` | Gateway token + Origin + CSRF |
 | `POST` | `/api/auth/login/password` | Gateway token + Origin + CSRF |
 | `GET` | `/api/auth/oidc/callback` | Gateway token + OIDC transaction |
 | `POST` | `/api/auth/register/federated/context` | Gateway token + Origin + pending federated transaction |
@@ -134,6 +136,12 @@ It accepts a bounded JSON `authorize.Request` with unknown fields rejected and
 returns an `authorize.Response` for allow, deny, and login-redirect decisions.
 The shared credential is accepted only in `X-SG-Gateway-Token`; bearer auth is
 not part of this protocol.
+
+Both registration context endpoints return `passwordPolicy` with the current
+registration organization's ZITADEL minimum length and required character classes.
+Website uses this policy for its password guidance and validation; ZITADEL enforces
+the policy when creating users. Registration validation failures return
+`{ "error": "registration_rejected", "message": "..." }` with the upstream reason.
 
 OAuth clients are resolved through the shared registry. Existing deployments
 may keep the `OAUTH_CLIENT_*` variables. Set `OAUTH_CLIENTS_JSON` to a JSON array

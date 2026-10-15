@@ -1112,6 +1112,7 @@ func (f *fakeTransactionRepository) close() error {
 }
 
 type fakeZitadelSessionClient struct {
+	passwordPolicyErr error
 	passwordSession   zitadel.Session
 	emailOTPChallenge zitadel.EmailOTPChallenge
 	emailOTPSession   zitadel.Session
@@ -1139,6 +1140,10 @@ type fakeZitadelSessionClient struct {
 	links             []zitadel.IDPLink
 	addedUserID       string
 	addedLink         zitadel.IDPLink
+}
+
+func (f *fakeZitadelSessionClient) GetPasswordPolicy(context.Context) (zitadel.PasswordPolicy, error) {
+	return zitadel.PasswordPolicy{MinLength: 8, HasLowercase: true, HasUppercase: true, HasNumber: true, HasSymbol: true}, f.passwordPolicyErr
 }
 
 func (f *fakeZitadelSessionClient) GetUserByID(_ context.Context, userID string) (zitadel.User, error) {

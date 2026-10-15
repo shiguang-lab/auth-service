@@ -105,6 +105,7 @@ type zitadelSessionClient interface {
 	GetUserByID(context.Context, string) (zitadel.User, error)
 	DeleteSession(context.Context, string, string) error
 	CreateHumanUser(context.Context, string, string, string) (zitadel.CreatedUser, error)
+	GetPasswordPolicy(context.Context) (zitadel.PasswordPolicy, error)
 	CreateHumanUserWithIDPLink(context.Context, string, string, string, zitadel.IDPLink) (zitadel.CreatedUser, error)
 	ListAuthorizations(context.Context, zitadel.AuthorizationFilter) ([]zitadel.Authorization, error)
 	StartIdentityProviderIntent(context.Context, string, string, string) (string, error)
@@ -416,7 +417,7 @@ func (s *Service) Context(response http.ResponseWriter, request *http.Request) {
 		writeJSON(response, http.StatusBadRequest, map[string]string{"error": "invalid_request"})
 		return
 	}
-	s.createAttempt(response, request, input.ReturnTo)
+	s.createAttempt(response, request, input.ReturnTo, nil)
 }
 
 func (s *Service) RegistrationContext(response http.ResponseWriter, request *http.Request) {
@@ -424,10 +425,15 @@ func (s *Service) RegistrationContext(response http.ResponseWriter, request *htt
 		writeJSON(response, http.StatusForbidden, map[string]string{"error": "invalid_origin"})
 		return
 	}
-	s.createAttempt(response, request, "/login")
+	policy, err := s.zitadel.GetPasswordPolicy(request.Context())
+	if err != nil {
+		s.serverError(response, err)
+		return
+	}
+	s.createAttempt(response, request, "/login", &policy)
 }
 
-func (s *Service) createAttempt(response http.ResponseWriter, request *http.Request, returnTo string) {
+func (s *Service) createAttempt(response http.ResponseWriter, request *http.Request, returnTo string, policy *zitadel.PasswordPolicy) {
 	transactionID, err := randomValue(32)
 	if err != nil {
 		s.serverError(response, err)
@@ -455,10 +461,14 @@ func (s *Service) createAttempt(response http.ResponseWriter, request *http.Requ
 		Secure:   true,
 		SameSite: http.SameSiteLaxMode,
 	})
-	writeJSON(response, http.StatusOK, map[string]any{
+	value := map[string]any{
 		"transactionId": transactionID,
 		"csrfToken":     csrf,
-	})
+	}
+	if policy != nil {
+		value["passwordPolicy"] = policy
+	}
+	writeJSON(response, http.StatusOK, value)
 }
 
 func (s *Service) Register(response http.ResponseWriter, request *http.Request) {
@@ -486,8 +496,7 @@ func (s *Service) Register(response http.ResponseWriter, request *http.Request) 
 	input.Email = strings.ToLower(strings.TrimSpace(input.Email))
 	if input.TransactionID == "" || !usernamePattern.MatchString(input.Username) ||
 		!emailPattern.MatchString(input.Email) || len(input.Email) > 200 ||
-		len(input.Password) < 8 || len(input.Password) > 200 ||
-		!containsLetter(input.Password) || !containsDigit(input.Password) {
+		len(input.Password) == 0 || len(input.Password) > 200 {
 		writeJSON(response, http.StatusBadRequest, map[string]string{"error": "invalid_registration"})
 		return
 	}
@@ -519,7 +528,7 @@ func (s *Service) Register(response http.ResponseWriter, request *http.Request) 
 			case http.StatusConflict:
 				writeJSON(response, http.StatusConflict, map[string]string{"error": "account_exists"})
 			case http.StatusBadRequest:
-				writeJSON(response, http.StatusBadRequest, map[string]string{"error": "registration_rejected"})
+				writeJSON(response, http.StatusBadRequest, map[string]string{"error": "registration_rejected", "message": apiError.Message})
 			default:
 				s.serverError(response, err)
 			}
@@ -549,6 +558,11 @@ func (s *Service) FederatedRegistrationContext(response http.ResponseWriter, req
 		writeJSON(response, http.StatusBadRequest, map[string]string{"error": "expired_registration"})
 		return
 	}
+	policy, err := s.zitadel.GetPasswordPolicy(request.Context())
+	if err != nil {
+		s.serverError(response, err)
+		return
+	}
 	http.SetCookie(response, &http.Cookie{
 		Name:     csrfCookieName,
 		Value:    pending.CSRFToken,
@@ -558,13 +572,14 @@ func (s *Service) FederatedRegistrationContext(response http.ResponseWriter, req
 		Secure:   true,
 		SameSite: http.SameSiteLaxMode,
 	})
-	writeJSON(response, http.StatusOK, map[string]string{
-		"transactionId": pending.TransactionID,
-		"csrfToken":     pending.CSRFToken,
-		"provider":      pending.Provider,
-		"email":         pending.SuggestedEmail,
-		"username":      pending.ExternalUserName,
-		"displayName":   pending.SuggestedName,
+	writeJSON(response, http.StatusOK, map[string]any{
+		"transactionId":  pending.TransactionID,
+		"csrfToken":      pending.CSRFToken,
+		"provider":       pending.Provider,
+		"email":          pending.SuggestedEmail,
+		"username":       pending.ExternalUserName,
+		"displayName":    pending.SuggestedName,
+		"passwordPolicy": policy,
 	})
 }
 
@@ -593,8 +608,7 @@ func (s *Service) RegisterFederated(response http.ResponseWriter, request *http.
 	input.Email = strings.ToLower(strings.TrimSpace(input.Email))
 	if input.TransactionID == "" || !usernamePattern.MatchString(input.Username) ||
 		!emailPattern.MatchString(input.Email) || len(input.Email) > 200 ||
-		len(input.Password) < 8 || len(input.Password) > 200 ||
-		!containsLetter(input.Password) || !containsDigit(input.Password) {
+		len(input.Password) == 0 || len(input.Password) > 200 {
 		writeJSON(response, http.StatusBadRequest, map[string]string{"error": "invalid_registration"})
 		return
 	}
@@ -640,7 +654,7 @@ func (s *Service) RegisterFederated(response http.ResponseWriter, request *http.
 			case http.StatusConflict:
 				writeJSON(response, http.StatusConflict, map[string]string{"error": "account_exists"})
 			case http.StatusBadRequest:
-				writeJSON(response, http.StatusBadRequest, map[string]string{"error": "registration_rejected"})
+				writeJSON(response, http.StatusBadRequest, map[string]string{"error": "registration_rejected", "message": apiError.Message})
 			default:
 				s.serverError(response, err)
 			}
@@ -2041,22 +2055,4 @@ func firstNonEmpty(values ...string) string {
 func identityProviderIntentCredentials(query url.Values) (string, string) {
 	return firstNonEmpty(query.Get("id"), query.Get("idp_intent_id"), query.Get("idpIntentId")),
 		firstNonEmpty(query.Get("token"), query.Get("idp_intent_token"), query.Get("idpIntentToken"))
-}
-
-func containsLetter(value string) bool {
-	for _, character := range value {
-		if character >= 'a' && character <= 'z' || character >= 'A' && character <= 'Z' {
-			return true
-		}
-	}
-	return false
-}
-
-func containsDigit(value string) bool {
-	for _, character := range value {
-		if character >= '0' && character <= '9' {
-			return true
-		}
-	}
-	return false
 }

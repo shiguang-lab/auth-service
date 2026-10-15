@@ -110,6 +110,7 @@ type IDPInformation struct {
 
 type APIError struct {
 	StatusCode int
+	Message    string
 }
 
 func (e *APIError) Error() string {
@@ -355,6 +356,33 @@ func (c *Client) ListIDPLinks(ctx context.Context, userID string) ([]IDPLink, er
 
 func (c *Client) CreateHumanUser(ctx context.Context, username, email, password string) (CreatedUser, error) {
 	return c.createHumanUser(ctx, username, email, password, nil)
+}
+
+type PasswordPolicy struct {
+	MinLength    uint64 `json:"minLength"`
+	HasUppercase bool   `json:"hasUppercase"`
+	HasLowercase bool   `json:"hasLowercase"`
+	HasNumber    bool   `json:"hasNumber"`
+	HasSymbol    bool   `json:"hasSymbol"`
+}
+
+func (c *Client) GetPasswordPolicy(ctx context.Context) (PasswordPolicy, error) {
+	var result struct {
+		Policy *struct {
+			MinLength    uint64 `json:"minLength,string"`
+			HasUppercase bool   `json:"hasUppercase"`
+			HasLowercase bool   `json:"hasLowercase"`
+			HasNumber    bool   `json:"hasNumber"`
+			HasSymbol    bool   `json:"hasSymbol"`
+		} `json:"policy"`
+	}
+	if err := c.doWithOrg(ctx, http.MethodGet, "/management/v1/policies/password/complexity", c.registrationPAT, c.organizationID, nil, &result); err != nil {
+		return PasswordPolicy{}, err
+	}
+	if result.Policy == nil {
+		return PasswordPolicy{}, errors.New("ZITADEL response does not include a password policy")
+	}
+	return PasswordPolicy(*result.Policy), nil
 }
 
 func (c *Client) CreateHumanUserWithIDPLink(
@@ -797,6 +825,7 @@ func (c *Client) request(ctx context.Context, method, path, bearer, orgID string
 	}
 	request.Host = c.host
 	request.Header.Set("Accept", "application/json")
+	request.Header.Set("Accept-Language", "zh-CN")
 	request.Header.Set("X-Forwarded-Proto", "https")
 	if orgID != "" {
 		request.Header.Set("x-zitadel-orgid", orgID)
@@ -818,7 +847,11 @@ func (c *Client) request(ctx context.Context, method, path, bearer, orgID string
 		return fmt.Errorf("read ZITADEL response: %w", err)
 	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return &APIError{StatusCode: response.StatusCode}
+		var payload struct {
+			Message string `json:"message"`
+		}
+		_ = json.Unmarshal(responseBody, &payload)
+		return &APIError{StatusCode: response.StatusCode, Message: payload.Message}
 	}
 	if result != nil && len(responseBody) > 0 {
 		if err := json.Unmarshal(responseBody, result); err != nil {

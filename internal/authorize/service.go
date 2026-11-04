@@ -3,6 +3,7 @@ package authorize
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -37,6 +38,7 @@ type Response struct {
 }
 
 type Service struct {
+	logger            *slog.Logger
 	deviceSessions    session.DeviceSessions
 	store             session.Store
 	signer            *identity.Signer
@@ -53,6 +55,7 @@ type platformRoleRefresher interface {
 
 func NewService(store session.Store, signer *identity.Signer, cookieName string, idleTTL, absoluteTTL time.Duration) *Service {
 	return &Service{
+		logger:            slog.Default(),
 		store:             store,
 		signer:            signer,
 		sessionCookieName: cookieName,
@@ -60,6 +63,20 @@ func NewService(store session.Store, signer *identity.Signer, cookieName string,
 		absoluteTTL:       absoluteTTL,
 		now:               time.Now,
 	}
+}
+
+func (s *Service) WithLogger(logger *slog.Logger) *Service {
+	s.logger = logger
+	return s
+}
+
+func (s *Service) sessionUnavailable(ctx context.Context, request Request, operation string, err error) Response {
+	s.logger.ErrorContext(ctx, "authorization session operation failed",
+		"request_id", request.RequestID,
+		"operation", operation,
+		"error", err,
+	)
+	return Response{Allow: false, Status: 503, Reason: "session_store_unavailable"}
 }
 
 func (s *Service) WithPlatformRoleRefresher(refresher platformRoleRefresher) *Service {
@@ -108,7 +125,7 @@ func (s *Service) decideCredential(ctx context.Context, credential string, reque
 		if errors.Is(err, session.ErrNotFound) {
 			return Response{Allow: false, Status: 401, Reason: credentialReason(broker, "invalid")}
 		}
-		return Response{Allow: false, Status: 503, Reason: "session_store_unavailable"}
+		return s.sessionUnavailable(ctx, request, "read_session", err)
 	}
 	if broker != (value.CredentialKind == session.CredentialKindLocalBroker) {
 		return Response{Allow: false, Status: 401, Reason: credentialReason(broker, "invalid")}
@@ -125,7 +142,7 @@ func (s *Service) decideCredential(ctx context.Context, credential string, reque
 			if errors.Is(err, session.ErrNotFound) {
 				return Response{Allow: false, Status: 401, Reason: "session_invalid"}
 			}
-			return Response{Allow: false, Status: 503, Reason: "session_store_unavailable"}
+			return s.sessionUnavailable(ctx, request, "resolve_device_session", err)
 		}
 	}
 	now := s.now()
@@ -148,7 +165,7 @@ func (s *Service) decideCredential(ctx context.Context, credential string, reque
 	if s.roleRefresher != nil {
 		value, err = s.roleRefresher.Refresh(ctx, credential, value)
 		if err != nil {
-			return Response{Allow: false, Status: 503, Reason: "session_store_unavailable"}
+			return s.sessionUnavailable(ctx, request, "refresh_platform_roles", err)
 		}
 		if !value.RevokedAt.IsZero() {
 			return Response{Allow: false, Status: 401, Reason: "session_revoked"}

@@ -217,7 +217,7 @@ func (s *Service) Refresh(ctx context.Context, sessionID string, current session
 	if err != nil {
 		return session.Session{}, err
 	}
-	return s.sessions.UpdatePlatformRoles(ctx, sessionID, current.Subject, roles, time.Now().UTC())
+	return s.sessions.UpdatePlatformRoles(ctx, sessionID, current.Subject, roles, current.PlatformRolesRefreshedAt, time.Now().UTC())
 }
 
 func (s *Service) SearchUsers(ctx context.Context, query string, limit int) ([]platformroleadmin.User, error) {

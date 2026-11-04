@@ -36,7 +36,7 @@ func TestUpdatePlatformRolesPreservesConcurrentSessionState(t *testing.T) {
 	if err := store.Revoke(context.Background(), "session-1", now.Add(time.Second)); err != nil {
 		t.Fatal(err)
 	}
-	updated, err := store.UpdatePlatformRoles(context.Background(), "session-1", "user-1", []string{"platform:points-auditor"}, now.Add(2*time.Second))
+	updated, err := store.UpdatePlatformRoles(context.Background(), "session-1", "user-1", []string{"platform:points-auditor"}, time.Time{}, now.Add(2*time.Second))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -81,5 +81,29 @@ func TestDeviceTouchPreservesStateAndCannotReviveRevokedOrExpiredGrants(t *testi
 	}
 	if _, err := store.TouchDeviceGrant(ctx, "browser", "native-reader", now, 30*24*time.Hour); !errors.Is(err, ErrNotFound) {
 		t.Fatal("browser upgraded through touch")
+	}
+}
+
+func TestStalePlatformRoleRefreshReturnsLatestSession(t *testing.T) {
+	store := NewMemoryStore()
+	ctx := context.Background()
+	now := time.Now().UTC()
+	latest := Session{Subject: "user", OrganizationID: "org-new", PlatformRoles: []string{"auditor"}, PlatformRolesRefreshedAt: now, RevokedAt: now}
+	if err := store.Put(ctx, "session", latest); err != nil {
+		t.Fatal(err)
+	}
+	value, err := store.UpdatePlatformRoles(ctx, "session", "user", []string{"admin"}, time.Time{}, now.Add(time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if value.PlatformRoles[0] != "auditor" || !value.PlatformRolesRefreshedAt.Equal(now) || value.RevokedAt.IsZero() || value.OrganizationID != "org-new" {
+		t.Fatalf("stale refresh overwrote latest session: %+v", value)
+	}
+	value, err = store.UpdatePlatformRoles(ctx, "session", "user", []string{"reader"}, now, now.Add(time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if value.PlatformRoles[0] != "reader" {
+		t.Fatalf("fresh snapshot did not update: %+v", value)
 	}
 }

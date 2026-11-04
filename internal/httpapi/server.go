@@ -112,7 +112,7 @@ func NewServer(
 		readiness = func(context.Context) error { return nil }
 	}
 	server := &Server{
-		decision:     decision,
+		decision:     decision.WithLogger(logger),
 		signer:       signer,
 		gatewayToken: sha256.Sum256([]byte(gatewayToken)),
 		readiness:    readiness,

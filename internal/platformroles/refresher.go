@@ -91,7 +91,7 @@ func (r *Refresher) Refresh(ctx context.Context, sessionID string, current sessi
 		roles = nil
 		r.logger.Warn("refresh platform roles failed closed", "subject", current.Subject, "error", directoryErr)
 	}
-	return r.store.UpdatePlatformRoles(ctx, sessionID, current.Subject, roles, now)
+	return r.store.UpdatePlatformRoles(ctx, sessionID, current.Subject, roles, current.PlatformRolesRefreshedAt, now)
 }
 
 func (r *Refresher) resolve(ctx context.Context, subject string) ([]string, error) {

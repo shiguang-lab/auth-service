@@ -141,7 +141,7 @@ func (s *RedisStore) TouchDeviceGrant(ctx context.Context, id, clientID string, 
 	return Session{}, errors.New("device grant update conflicted repeatedly")
 }
 
-func (s *RedisStore) UpdatePlatformRoles(ctx context.Context, id, subject string, roles []string, refreshedAt time.Time) (Session, error) {
+func (s *RedisStore) UpdatePlatformRoles(ctx context.Context, id, subject string, roles []string, previousRefreshedAt, refreshedAt time.Time) (Session, error) {
 	if id == "" || subject == "" {
 		return Session{}, ErrNotFound
 	}
@@ -166,6 +166,12 @@ func (s *RedisStore) UpdatePlatformRoles(ctx context.Context, id, subject string
 			}
 			if value.Subject != subject {
 				return ErrNotFound
+			}
+			// Another request already refreshed this snapshot. Reuse its current
+			// session instead of writing the same refresh and conflicting again.
+			if !value.PlatformRolesRefreshedAt.Equal(previousRefreshedAt) {
+				updated = value
+				return nil
 			}
 			value.PlatformRoles = append([]string(nil), roles...)
 			value.PlatformRolesRefreshedAt = refreshedAt

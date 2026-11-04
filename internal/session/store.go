@@ -45,7 +45,9 @@ type Store interface {
 	Get(context.Context, string) (Session, error)
 	Put(context.Context, string, Session) error
 	TouchDeviceGrant(context.Context, string, string, time.Time, time.Duration) (Session, error)
-	UpdatePlatformRoles(context.Context, string, string, []string, time.Time) (Session, error)
+	// UpdatePlatformRoles refreshes the observed snapshot once, returning the
+	// latest session if another request has already refreshed it.
+	UpdatePlatformRoles(context.Context, string, string, []string, time.Time, time.Time) (Session, error)
 	Revoke(context.Context, string, time.Time) error
 	Ping(context.Context) error
 	Close() error
@@ -95,7 +97,7 @@ func (s *MemoryStore) TouchDeviceGrant(_ context.Context, id, clientID string, n
 	return clone(updated), nil
 }
 
-func (s *MemoryStore) UpdatePlatformRoles(_ context.Context, id, subject string, roles []string, refreshedAt time.Time) (Session, error) {
+func (s *MemoryStore) UpdatePlatformRoles(_ context.Context, id, subject string, roles []string, previousRefreshedAt, refreshedAt time.Time) (Session, error) {
 	if id == "" || subject == "" {
 		return Session{}, ErrNotFound
 	}
@@ -104,6 +106,9 @@ func (s *MemoryStore) UpdatePlatformRoles(_ context.Context, id, subject string,
 	value, ok := s.sessions[id]
 	if !ok || value.Subject != subject {
 		return Session{}, ErrNotFound
+	}
+	if !value.PlatformRolesRefreshedAt.Equal(previousRefreshedAt) {
+		return clone(value), nil
 	}
 	value.PlatformRoles = append([]string(nil), roles...)
 	value.PlatformRolesRefreshedAt = refreshedAt

@@ -665,7 +665,7 @@ func (c *Client) SetUserMetadata(ctx context.Context, userID, key, value string)
 	body := map[string]any{
 		"metadata": []map[string]string{{
 			"key":   key,
-			"value": value,
+			"value": base64.StdEncoding.EncodeToString([]byte(value)),
 		}},
 	}
 	return c.do(ctx, http.MethodPost, "/v2/users/"+url.PathEscape(userID)+"/metadata", c.pat, body, nil)

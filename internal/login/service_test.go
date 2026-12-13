@@ -1,13 +1,16 @@
 package login
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"net/textproto"
 	"net/url"
 	"strings"
 	"sync"
@@ -1133,6 +1136,8 @@ type fakeZitadelSessionClient struct {
 	profileUser       zitadel.User
 	profileUserID     string
 	profileErr        error
+	metadata          map[string]string
+	metadataErr       error
 	createdUsername   string
 	createdEmail      string
 	createdPassword   string
@@ -1265,12 +1270,114 @@ func (f *fakeZitadelSessionClient) UpdateHumanUser(_ context.Context, _ string, 
 	return nil
 }
 
-func (f *fakeZitadelSessionClient) SetUserMetadata(context.Context, string, string, string) error {
+func (f *fakeZitadelSessionClient) SetUserMetadata(_ context.Context, _ string, key, value string) error {
+	if f.metadataErr != nil {
+		return f.metadataErr
+	}
+	if f.metadata == nil {
+		f.metadata = map[string]string{}
+	}
+	f.metadata[key] = value
 	return nil
 }
 
-func (f *fakeZitadelSessionClient) GetUserMetadata(context.Context, string, string) (string, error) {
-	return "", nil
+func (f *fakeZitadelSessionClient) GetUserMetadata(_ context.Context, _ string, key string) (string, error) {
+	return f.metadata[key], nil
+}
+
+func TestUploadAvatarStoresInS3AndPersistsStaticURL(t *testing.T) {
+	var uploadedPath string
+	var uploadedAuth string
+	var uploadedBody []byte
+	s3Server := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		if request.Method != http.MethodPut {
+			t.Fatalf("unexpected S3 method %s", request.Method)
+		}
+		uploadedPath = request.URL.Path
+		uploadedAuth = request.Header.Get("Authorization")
+		uploadedBody, _ = io.ReadAll(request.Body)
+		response.WriteHeader(http.StatusOK)
+	}))
+	defer s3Server.Close()
+
+	service, _, zitadelClient, sessions := newDirectLoginTestService()
+	service.cfg.S3Endpoint = strings.TrimPrefix(s3Server.URL, "http://")
+	service.cfg.S3AccessKey = "test-key"
+	service.cfg.S3SecretKey = "test-secret"
+	service.cfg.S3Bucket = "public-media"
+	service.cfg.StaticBaseURL = "https://static.shiguanglab.com"
+	service.providerHTTP = s3Server.Client()
+	zitadelClient.profileUser = zitadel.User{
+		ID:          "user-1",
+		LoginName:   "alice",
+		DisplayName: "Alice",
+		Email:       "alice@example.com",
+	}
+
+	sessionID := "session-avatar-1"
+	now := time.Now().UTC()
+	if err := sessions.Put(context.Background(), sessionID, session.Session{
+		Subject:           "user-1",
+		PreferredUsername: "alice",
+		DisplayName:       "Alice",
+		Email:             "alice@example.com",
+		CreatedAt:         now,
+		LastSeenAt:        now,
+	}); err != nil {
+		t.Fatalf("put session: %v", err)
+	}
+
+	var body bytes.Buffer
+	writer := multipart.NewWriter(&body)
+	partHeader := make(textproto.MIMEHeader)
+	partHeader.Set("Content-Disposition", `form-data; name="file"; filename="avatar.PNG"`)
+	partHeader.Set("Content-Type", "application/octet-stream")
+	part, err := writer.CreatePart(partHeader)
+	if err != nil {
+		t.Fatalf("create multipart: %v", err)
+	}
+	pngBytes := []byte("\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")
+	if _, err := part.Write(pngBytes); err != nil {
+		t.Fatalf("write part: %v", err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatalf("close writer: %v", err)
+	}
+
+	request := httptest.NewRequest(http.MethodPost, "/api/account/avatar", &body)
+	request.Header.Set("Content-Type", writer.FormDataContentType())
+	request.AddCookie(&http.Cookie{Name: service.cfg.SessionCookieName, Value: sessionID})
+	response := httptest.NewRecorder()
+
+	service.UploadAvatar(response, request)
+
+	if response.Code != http.StatusOK {
+		t.Fatalf("status = %d body=%s", response.Code, response.Body.String())
+	}
+	if !strings.HasPrefix(uploadedPath, "/public-media/avatars/") || !strings.HasSuffix(uploadedPath, ".png") {
+		t.Fatalf("uploadedPath = %q", uploadedPath)
+	}
+	if !strings.HasPrefix(uploadedAuth, "AWS4-HMAC-SHA256 Credential=test-key/") {
+		t.Fatalf("uploadedAuth = %q", uploadedAuth)
+	}
+	if !bytes.Equal(uploadedBody, pngBytes) {
+		t.Fatalf("uploaded body mismatch")
+	}
+
+	var result struct {
+		AvatarURL string `json:"avatarURL"`
+		Hash      string `json:"hash"`
+	}
+	if err := json.NewDecoder(response.Body).Decode(&result); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	wantURL := "https://static.shiguanglab.com/avatars/" + result.Hash + ".png"
+	if result.AvatarURL != wantURL {
+		t.Fatalf("avatarURL = %q, want %q", result.AvatarURL, wantURL)
+	}
+	if zitadelClient.metadata["avatar_url"] != wantURL {
+		t.Fatalf("persisted metadata = %q, want %q", zitadelClient.metadata["avatar_url"], wantURL)
+	}
 }
 
 var _ transactionRepository = (*fakeTransactionRepository)(nil)

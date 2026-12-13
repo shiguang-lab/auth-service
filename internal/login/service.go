@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"mime"
 	"net"
 	"net/http"
 	"net/url"
@@ -1571,10 +1572,13 @@ func (s *Service) Profile(response http.ResponseWriter, request *http.Request) {
 // s3Put uploads content to the configured S3-compatible bucket using AWS
 // Signature V4. The object key includes an "avatars/" prefix for namespacing.
 func (s *Service) s3Put(ctx context.Context, key, contentType string, body io.Reader) error {
-	endpoint := s.cfg.S3Endpoint
-	bucket := s.cfg.S3Bucket
-	accessKey := s.cfg.S3AccessKey
-	secretKey := s.cfg.S3SecretKey
+	endpoint := strings.TrimSpace(s.cfg.S3Endpoint)
+	bucket := strings.TrimSpace(s.cfg.S3Bucket)
+	accessKey := strings.TrimSpace(s.cfg.S3AccessKey)
+	secretKey := strings.TrimSpace(s.cfg.S3SecretKey)
+	if endpoint == "" || bucket == "" || accessKey == "" || secretKey == "" {
+		return errors.New("S3 avatar storage is not configured")
+	}
 	scheme := "http"
 	if s.cfg.S3UseSSL {
 		scheme = "https"
@@ -1592,7 +1596,6 @@ func (s *Service) s3Put(ctx context.Context, key, contentType string, body io.Re
 	}
 	request.Header.Set("Content-Type", contentType)
 	request.Host = endpoint
-	request.Header.Set("Host", endpoint)
 
 	// AWS Signature V4
 	now := time.Now().UTC()
@@ -1607,7 +1610,7 @@ func (s *Service) s3Put(ctx context.Context, key, contentType string, body io.Re
 
 	canonicalHeaders := []string{"host", "x-amz-content-sha256", "x-amz-date"}
 	canonicalRequest := request.Method + "\n" +
-		request.URL.Path + "\n" +
+		request.URL.EscapedPath() + "\n" +
 		"\n" +
 		"host:" + request.Host + "\n" +
 		"x-amz-content-sha256:" + bodyHash + "\n" +
@@ -1637,7 +1640,11 @@ func (s *Service) s3Put(ctx context.Context, key, contentType string, body io.Re
 		", Signature=" + signature
 	request.Header.Set("Authorization", authHeader)
 
-	response, err := http.DefaultClient.Do(request)
+	client := s.providerHTTP
+	if client == nil {
+		client = &http.Client{Timeout: 30 * time.Second}
+	}
+	response, err := client.Do(request)
 	if err != nil {
 		return fmt.Errorf("S3 PUT request: %w", err)
 	}
@@ -1652,6 +1659,19 @@ func (s *Service) s3Put(ctx context.Context, key, contentType string, body io.Re
 func sha256HexContentBytes(data []byte) string {
 	hash := sha256.Sum256(data)
 	return hex.EncodeToString(hash[:])
+}
+
+func normalizeAvatarContentType(raw string) string {
+	mediaType, _, err := mime.ParseMediaType(strings.TrimSpace(raw))
+	if err != nil {
+		mediaType = strings.TrimSpace(strings.ToLower(raw))
+	} else {
+		mediaType = strings.ToLower(mediaType)
+	}
+	if mediaType == "image/jpg" {
+		return "image/jpeg"
+	}
+	return mediaType
 }
 
 // UploadAvatar accepts a multipart file upload, stores the file in the
@@ -1678,23 +1698,27 @@ func (s *Service) UploadAvatar(response http.ResponseWriter, request *http.Reque
 	}
 	defer file.Close()
 
-	// Validate file type by extension / content type.
-	contentType := header.Header.Get("Content-Type")
-	if contentType == "" {
-		contentType = "application/octet-stream"
-	}
-	allowedTypes := map[string]bool{
-		"image/jpeg": true, "image/png": true, "image/gif": true, "image/webp": true,
-	}
-	if !allowedTypes[contentType] {
-		writeJSON(response, http.StatusBadRequest, map[string]string{"error": "unsupported_file_type"})
-		return
-	}
-
-	// Read file content for hash.
+	// Read file content for hash and content-type sniffing.
 	content, err := io.ReadAll(file)
 	if err != nil {
 		s.serverError(response, err)
+		return
+	}
+
+	// Validate file type by header or sniffed content type.
+	contentType := normalizeAvatarContentType(header.Header.Get("Content-Type"))
+	if contentType == "" || contentType == "application/octet-stream" {
+		contentType = normalizeAvatarContentType(http.DetectContentType(content))
+	}
+	defaultExts := map[string]string{
+		"image/jpeg": ".jpg",
+		"image/png":  ".png",
+		"image/gif":  ".gif",
+		"image/webp": ".webp",
+	}
+	defaultExt, allowed := defaultExts[contentType]
+	if !allowed {
+		writeJSON(response, http.StatusBadRequest, map[string]string{"error": "unsupported_file_type"})
 		return
 	}
 
@@ -1704,7 +1728,10 @@ func (s *Service) UploadAvatar(response http.ResponseWriter, request *http.Reque
 	hash := hex.EncodeToString(hasher.Sum(nil))
 
 	// S3 key: avatars/{hash}{ext}
-	ext := path.Ext(header.Filename)
+	ext := strings.ToLower(path.Ext(header.Filename))
+	if ext == "" {
+		ext = defaultExt
+	}
 	key := "avatars/" + hash + ext
 
 	// Upload to S3.
@@ -1714,11 +1741,13 @@ func (s *Service) UploadAvatar(response http.ResponseWriter, request *http.Reque
 		return
 	}
 
-	avatarURL := fmt.Sprintf("%s/%s/%s", s.cfg.StaticBaseURL, s.cfg.S3Bucket, key)
+	avatarURL := fmt.Sprintf("%s/%s", s.cfg.StaticBaseURL, key)
 
 	// Persist avatar URL as ZITADEL user metadata.
 	if err := s.zitadel.SetUserMetadata(request.Context(), value.Subject, "avatar_url", avatarURL); err != nil {
-		s.logger.Warn("set avatar metadata in ZITADEL", "error", err)
+		s.logger.Error("set avatar metadata in ZITADEL", "error", err)
+		writeJSON(response, http.StatusInternalServerError, map[string]string{"error": "upload_failed"})
+		return
 	}
 
 	// Reload updated profile and refresh session.

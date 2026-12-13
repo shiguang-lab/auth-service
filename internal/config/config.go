@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/url"
 	"os"
 	"regexp"
@@ -198,7 +199,7 @@ func Load() (Config, error) {
 		OIDCRedirectURL:            envOr("OIDC_REDIRECT_URL", "https://shiguanglab.com/api/auth/oidc/callback"),
 		OIDCProviderIDs:            providerIDs,
 		FeishuAppID:                strings.TrimSpace(os.Getenv("FEISHU_APP_ID")),
-		AllowedReturnOrigins:       splitCSV(envOr("ALLOWED_RETURN_ORIGINS", "https://shiguanglab.com,https://www.shiguanglab.com,https://opc.shiguanglab.com,https://huiguang.shiguanglab.com,https://point.shiguanglab.com,https://skills.shiguanglab.com,https://studio.plasmic.shiguanglab.com,https://canvas.plasmic.shiguanglab.com")),
+		AllowedReturnOrigins:       splitCSV(envOr("ALLOWED_RETURN_ORIGINS", "https://shiguanglab.com,https://www.shiguanglab.com,https://opc.shiguanglab.com,https://huiguang.shiguanglab.com,https://point.shiguanglab.com,https://skills.shiguanglab.com,https://plasmic-studio.shiguanglab.com,https://plasmic-canvas.shiguanglab.com")),
 		IAMRoleAdminOrigins:        splitCSV(envOr("IAM_ROLE_ADMIN_ORIGINS", "https://shiguanglab.com,https://point.shiguanglab.com")),
 		IAMRoleCommandPrefix:       envOr("IAM_ROLE_COMMAND_PREFIX", "auth:iam-role-command:"),
 		IAMRoleCommandTTL:          iamRoleCommandTTL,
@@ -207,11 +208,11 @@ func Load() (Config, error) {
 		LocalIdentityServiceToken:  strings.TrimSpace(os.Getenv("LOCAL_IDENTITY_SERVICE_TOKEN")),
 		LocalIdentityRedisPrefix:   envOr("LOCAL_IDENTITY_REDIS_PREFIX", "auth:local-identity:"),
 		DefaultEntitlements:        splitCSV(envOr("DEFAULT_ENTITLEMENTS", "superagents:access,huiguang:access,platform:access,plasmic:access")),
-		S3Endpoint:                 envOr("SA_S3_ENDPOINT", "localhost:9000"),
+		S3Endpoint:                 resolveS3Endpoint(),
 		S3AccessKey:                envOr("SA_S3_ACCESS_KEY", "opc"),
-		S3SecretKey:                os.Getenv("SA_S3_SECRET_KEY"),
-		S3Bucket:                   envOr("SA_S3_BUCKET", "opc-skills"),
-		S3UseSSL:                   envOr("SA_S3_SSL", "") == "true",
+		S3SecretKey:                strings.TrimSpace(os.Getenv("SA_S3_SECRET_KEY")),
+		S3Bucket:                   envOr("SA_PUBLIC_S3_BUCKET", envOr("SA_S3_BUCKET", "public-media")),
+		S3UseSSL:                   strings.EqualFold(envOr("SA_S3_SSL", ""), "true"),
 		StaticBaseURL:              strings.TrimRight(envOr("STATIC_BASE_URL", "https://static.shiguanglab.com"), "/"),
 		IdentityIssuer:             envOr("IDENTITY_ISSUER", "https://auth.shiguanglab.com"),
 		SigningKeyFile:             strings.TrimSpace(os.Getenv("IDENTITY_SIGNING_KEY_FILE")),
@@ -625,6 +626,23 @@ func envOr(name, fallback string) string {
 		return value
 	}
 	return fallback
+}
+
+func resolveS3Endpoint() string {
+	endpoint := envOr("SA_S3_ENDPOINT", "localhost:9000")
+	if strings.Contains(endpoint, "://") {
+		if parsed, err := url.Parse(endpoint); err == nil && parsed.Host != "" {
+			endpoint = parsed.Host
+		}
+	}
+	endpoint = strings.TrimRight(endpoint, "/")
+	port := strings.TrimSpace(os.Getenv("SA_S3_PORT"))
+	if port != "" {
+		if _, _, err := net.SplitHostPort(endpoint); err != nil {
+			return net.JoinHostPort(endpoint, port)
+		}
+	}
+	return endpoint
 }
 
 func durationOr(name string, fallback time.Duration) (time.Duration, error) {

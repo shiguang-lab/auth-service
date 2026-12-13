@@ -2,6 +2,7 @@ package zitadel
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -146,5 +147,40 @@ func assertTextQuery(t *testing.T, body map[string]any, queryName, valueName, fo
 	}
 	if _, exists := value[forbiddenName]; exists {
 		t.Fatalf("query contains forbidden field %q: %#v", forbiddenName, value)
+	}
+}
+
+func TestSetUserMetadataBase64EncodesValue(t *testing.T) {
+	const wantURL = "https://static.shiguanglab.com/avatars/abc.png"
+	server := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		if request.Method != http.MethodPost || request.URL.Path != "/v2/users/user-1/metadata" {
+			t.Fatalf("unexpected request: %s %s", request.Method, request.URL.Path)
+		}
+		var payload struct {
+			Metadata []struct {
+				Key   string `json:"key"`
+				Value string `json:"value"`
+			} `json:"metadata"`
+		}
+		if err := json.NewDecoder(request.Body).Decode(&payload); err != nil {
+			t.Fatalf("decode body: %v", err)
+		}
+		if len(payload.Metadata) != 1 || payload.Metadata[0].Key != "avatar_url" {
+			t.Fatalf("unexpected metadata: %#v", payload.Metadata)
+		}
+		decoded, err := base64.StdEncoding.DecodeString(payload.Metadata[0].Value)
+		if err != nil {
+			t.Fatalf("expected base64 value, got %q: %v", payload.Metadata[0].Value, err)
+		}
+		if string(decoded) != wantURL {
+			t.Fatalf("decoded value = %q, want %q", string(decoded), wantURL)
+		}
+		response.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	client := &Client{baseURL: server.URL, http: server.Client(), pat: "pat"}
+	if err := client.SetUserMetadata(context.Background(), "user-1", "avatar_url", wantURL); err != nil {
+		t.Fatalf("SetUserMetadata failed: %v", err)
 	}
 }

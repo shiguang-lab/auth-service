@@ -22,6 +22,7 @@ const (
 	ScopeDocumentsWrite = "documents:write"
 	ScopeWebSession     = "web:session"
 	ScopeOfflineAccess  = "offline_access"
+	ScopeProfile        = "profile"
 )
 
 const redirectPath = "/callback"

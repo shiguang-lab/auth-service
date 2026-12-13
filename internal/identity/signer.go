@@ -198,6 +198,47 @@ func (s *Signer) JWKS() jwk.Set {
 	return s.publicKeys
 }
 
+// VerifyAccessToken validates an RS256 OAuth access token ("at+jwt") signed
+// by this issuer and extracts its claims.
+func (s *Signer) VerifyAccessToken(raw string, now time.Time) (AccessToken, error) {
+	msg, err := jws.Parse([]byte(raw))
+	if err != nil || len(msg.Signatures()) == 0 {
+		return AccessToken{}, errors.New("invalid access token")
+	}
+	typ, _ := msg.Signatures()[0].ProtectedHeaders().Type()
+	if typ != "at+jwt" {
+		return AccessToken{}, errors.New("invalid access token type")
+	}
+
+	parsed, err := jwt.Parse(
+		[]byte(raw),
+		jwt.WithKeySet(s.publicKeys),
+		jwt.WithIssuer(s.issuer),
+		jwt.WithClock(jwt.ClockFunc(func() time.Time { return now })),
+	)
+	if err != nil {
+		return AccessToken{}, fmt.Errorf("verify access token: %w", err)
+	}
+
+	subject, ok := parsed.Subject()
+	if !ok || subject == "" {
+		return AccessToken{}, errors.New("missing access token subject")
+	}
+	var out AccessToken
+	out.Subject = subject
+	if aud, ok := parsed.Audience(); ok && len(aud) > 0 {
+		out.Audience = aud[0]
+	}
+	_ = parsed.Get("sid", &out.SessionID)
+	_ = parsed.Get("client_id", &out.ClientID)
+	_ = parsed.Get("scope", &out.Scope)
+	_ = parsed.Get("name", &out.DisplayName)
+	_ = parsed.Get("org_id", &out.OrganizationID)
+	_ = parsed.Get("roles", &out.Roles)
+	_ = parsed.Get("entitlements", &out.Entitlements)
+	return out, nil
+}
+
 func loadPrivateKey(path string) (*rsa.PrivateKey, error) {
 	body, err := os.ReadFile(path)
 	if err != nil {

@@ -456,3 +456,34 @@ func TestAppMetadataExposesOnlyRegisteredPublicFields(t *testing.T) {
 		}
 	}
 }
+
+func TestUserInfoRequiresValidAccessToken(t *testing.T) {
+	handler, h := newTestHandler(t)
+
+	missing := httptest.NewRequest(http.MethodGet, "/oauth/userinfo", nil)
+	missingRec := httptest.NewRecorder()
+	handler.UserInfo(missingRec, missing)
+	if missingRec.Code != http.StatusUnauthorized {
+		t.Fatalf("missing token status = %d, want 401", missingRec.Code)
+	}
+
+	h.seedSession(t, "sess-1", testSubject, []string{testEntitle})
+	tokens := h.issueTokens(t)
+	req := httptest.NewRequest(http.MethodGet, "/oauth/userinfo", nil)
+	req.Header.Set("Authorization", "Bearer "+tokens.AccessToken)
+	rec := httptest.NewRecorder()
+	handler.UserInfo(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("valid token status = %d, want 200 (%s)", rec.Code, rec.Body.String())
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("decode userinfo: %v", err)
+	}
+	if payload["sub"] != testSubject {
+		t.Fatalf("sub = %v, want %s", payload["sub"], testSubject)
+	}
+	if payload["name"] == "" {
+		t.Fatalf("expected non-empty name, got %v", payload["name"])
+	}
+}

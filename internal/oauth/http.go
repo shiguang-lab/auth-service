@@ -33,6 +33,7 @@ func (h *Handler) Metadata(response http.ResponseWriter, _ *http.Request) {
 		"issuer":                                issuer,
 		"authorization_endpoint":                issuer + "/oauth/authorize",
 		"token_endpoint":                        issuer + "/oauth/token",
+		"userinfo_endpoint":                     issuer + "/oauth/userinfo",
 		"device_authorization_endpoint":         issuer + "/oauth/device/authorize",
 		"revocation_endpoint":                   issuer + "/oauth/revoke",
 		"jwks_uri":                              issuer + "/.well-known/jwks.json",
@@ -147,11 +148,19 @@ func (h *Handler) DeviceDecision(response http.ResponseWriter, request *http.Req
 	writeJSON(response, http.StatusOK, map[string]string{"status": status})
 }
 
+func bearerToken(authorization string) (string, bool) {
+	scheme, token, ok := strings.Cut(authorization, " ")
+	if !ok || !strings.EqualFold(scheme, "Bearer") {
+		return "", false
+	}
+	token = strings.TrimSpace(token)
+	return token, token != ""
+}
+
 func (h *Handler) WebSessionTicket(response http.ResponseWriter, request *http.Request) {
 	setNoStore(response)
-	authorization := request.Header.Get("Authorization")
-	scheme, token, ok := strings.Cut(authorization, " ")
-	if !ok || !strings.EqualFold(scheme, "Bearer") || strings.TrimSpace(token) == "" {
+	token, ok := bearerToken(request.Header.Get("Authorization"))
+	if !ok {
 		writeOAuthError(response, http.StatusUnauthorized, "invalid_token")
 		return
 	}
@@ -159,7 +168,7 @@ func (h *Handler) WebSessionTicket(response http.ResponseWriter, request *http.R
 		writeOAuthError(response, http.StatusBadRequest, "invalid_request")
 		return
 	}
-	result, err := h.service.CreateWebSessionTicket(request.Context(), strings.TrimSpace(token), request.PostForm.Get("return_to"))
+	result, err := h.service.CreateWebSessionTicket(request.Context(), token, request.PostForm.Get("return_to"))
 	if err != nil {
 		writeOAuthError(response, http.StatusUnauthorized, "invalid_token")
 		return
@@ -386,6 +395,24 @@ func writeJSON(response http.ResponseWriter, status int, payload any) {
 	response.Header().Set("Content-Length", strconv.Itoa(len(body)))
 	response.WriteHeader(status)
 	_, _ = response.Write(body)
+}
+
+// UserInfo handles GET /oauth/userinfo using a Bearer access token.
+func (h *Handler) UserInfo(response http.ResponseWriter, request *http.Request) {
+	setNoStore(response)
+	token, ok := bearerToken(request.Header.Get("Authorization"))
+	if !ok {
+		response.Header().Set("WWW-Authenticate", `Bearer error="invalid_token"`)
+		writeOAuthError(response, http.StatusUnauthorized, "invalid_token")
+		return
+	}
+	info, err := h.service.UserInfo(request.Context(), token)
+	if err != nil {
+		response.Header().Set("WWW-Authenticate", `Bearer error="invalid_token"`)
+		writeOAuthError(response, http.StatusUnauthorized, "invalid_token")
+		return
+	}
+	writeJSON(response, http.StatusOK, info)
 }
 
 // AppMetadata exposes only registered presentation and native callback settings.

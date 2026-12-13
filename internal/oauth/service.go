@@ -46,6 +46,7 @@ var ScopeDescriptions = map[string]string{
 	ScopeDocumentsWrite: "创建、修改和删除你的文档",
 	ScopeWebSession:     "在应用内打开已登录的拾光页面",
 	ScopeOfflineAccess:  "在你关闭浏览器后仍保持登录（长期访问）",
+	ScopeProfile:        "读取你的基础账号信息（昵称、头像、邮箱）",
 }
 
 type DeviceAuthorizationResponse struct {
@@ -786,6 +787,53 @@ func (s *Service) loginRedirect(request AuthorizeRequest) string {
 		separator = "&"
 	}
 	return s.loginURL + separator + login.Encode()
+}
+
+// UserInfoResponse is the OAuth 2.0 / OIDC UserInfo payload returned for a
+// valid Bearer access token.
+type UserInfoResponse struct {
+	Subject           string   `json:"sub"`
+	Name              string   `json:"name,omitempty"`
+	Email             string   `json:"email,omitempty"`
+	PreferredUsername string   `json:"preferred_username,omitempty"`
+	Picture           string   `json:"picture,omitempty"`
+	OrganizationID    string   `json:"org_id,omitempty"`
+	Roles             []string `json:"roles,omitempty"`
+	Entitlements      []string `json:"entitlements,omitempty"`
+}
+
+type avatarMetadataReader interface {
+	GetUserMetadata(context.Context, string, string) (string, error)
+}
+
+// UserInfo verifies an OAuth Bearer access token and returns the user's profile.
+func (s *Service) UserInfo(ctx context.Context, accessToken string) (UserInfoResponse, error) {
+	claims, err := s.signer.VerifyAccessToken(accessToken, s.now())
+	if err != nil {
+		return UserInfoResponse{}, ErrInvalidGrant
+	}
+	info := UserInfoResponse{
+		Subject:        claims.Subject,
+		Name:           claims.DisplayName,
+		OrganizationID: claims.OrganizationID,
+		Roles:          claims.Roles,
+		Entitlements:   claims.Entitlements,
+	}
+	if s.deviceDirectory != nil {
+		if user, err := s.deviceDirectory.GetUserByID(ctx, claims.Subject); err == nil {
+			if user.DisplayName != "" {
+				info.Name = user.DisplayName
+			}
+			info.Email = user.Email
+			info.PreferredUsername = user.LoginName
+		}
+		if reader, ok := s.deviceDirectory.(avatarMetadataReader); ok {
+			if avatarURL, err := reader.GetUserMetadata(ctx, claims.Subject, "avatar_url"); err == nil && avatarURL != "" {
+				info.Picture = avatarURL
+			}
+		}
+	}
+	return info, nil
 }
 
 func describeScopes(scopes []string) []ScopePrompt {

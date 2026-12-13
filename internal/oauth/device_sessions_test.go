@@ -113,7 +113,7 @@ func TestDeviceCookiesAreProductScopedAndNeverExtendDeviceGrant(t *testing.T) {
 	if !after.LastSeenAt.Equal(before.LastSeenAt) || !after.CredentialExpiresAt.Equal(before.CredentialExpiresAt) {
 		t.Fatal("background cookie checks kept device alive")
 	}
-	for _, host := range []string{"shiguanglab.com", "studio.plasmic.shiguanglab.com", "other.example"} {
+	for _, host := range []string{"shiguanglab.com", "plasmic-studio.shiguanglab.com", "other.example"} {
 		if _, err := h.service.ResolveDeviceSession(ctx, cookie, host); !errors.Is(err, session.ErrNotFound) {
 			t.Fatalf("cookie accepted by %s: %v", host, err)
 		}

@@ -1504,12 +1504,21 @@ func (s *Service) Session(response http.ResponseWriter, request *http.Request) {
 			"name": value.OrganizationName,
 		}
 	}
+	var avatarURL string
+	if s.zitadel != nil && value.Subject != "" {
+		var metaErr error
+		avatarURL, metaErr = s.zitadel.GetUserMetadata(request.Context(), value.Subject, "avatar_url")
+		if metaErr != nil {
+			s.logger.Warn("load avatar metadata for session", "error", metaErr)
+		}
+	}
 	writeJSON(response, http.StatusOK, map[string]any{
 		"authenticated":     true,
 		"subject":           value.Subject,
 		"displayName":       value.DisplayName,
 		"email":             value.Email,
 		"preferredUsername": value.PreferredUsername,
+		"avatarURL":         avatarURL,
 		"entitlements":      value.Entitlements,
 		"organization":      organization,
 		"roles":             value.Roles,
@@ -1550,7 +1559,10 @@ func (s *Service) Profile(response http.ResponseWriter, request *http.Request) {
 			s.logger.Warn("refresh session profile summary", "error", err)
 		}
 	}
-	avatarURL, _ := s.zitadel.GetUserMetadata(request.Context(), value.Subject, "avatar_url")
+	avatarURL, metaErr := s.zitadel.GetUserMetadata(request.Context(), value.Subject, "avatar_url")
+	if metaErr != nil {
+		s.logger.Warn("load avatar metadata for profile", "error", metaErr)
+	}
 	writeJSON(response, http.StatusOK, map[string]any{
 		"id":                profile.ID,
 		"loginName":         profile.LoginName,

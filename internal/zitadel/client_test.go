@@ -184,3 +184,28 @@ func TestSetUserMetadataBase64EncodesValue(t *testing.T) {
 		t.Fatalf("SetUserMetadata failed: %v", err)
 	}
 }
+
+func TestGetUserMetadataUsesManagementSearchAndDecodesBase64(t *testing.T) {
+	const wantURL = "https://static.shiguanglab.com/avatars/abc.png"
+	server := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		if request.Method != http.MethodPost || request.URL.Path != "/management/v1/users/user-1/metadata/_search" {
+			t.Fatalf("unexpected request: %s %s", request.Method, request.URL.Path)
+		}
+		_ = json.NewEncoder(response).Encode(map[string]any{
+			"result": []map[string]string{{
+				"key":   "avatar_url",
+				"value": base64.StdEncoding.EncodeToString([]byte(wantURL)),
+			}},
+		})
+	}))
+	defer server.Close()
+
+	client := &Client{baseURL: server.URL, http: server.Client(), pat: "pat"}
+	got, err := client.GetUserMetadata(context.Background(), "user-1", "avatar_url")
+	if err != nil {
+		t.Fatalf("GetUserMetadata failed: %v", err)
+	}
+	if got != wantURL {
+		t.Fatalf("GetUserMetadata = %q, want %q", got, wantURL)
+	}
+}

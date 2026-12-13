@@ -679,7 +679,7 @@ func (c *Client) GetUserMetadata(ctx context.Context, userID, key string) (strin
 			Value string `json:"value"`
 		} `json:"result"`
 	}
-	if err := c.do(ctx, http.MethodPost, "/v2/users/"+url.PathEscape(userID)+"/metadata/_search", c.pat, map[string]any{}, &found); err != nil {
+	if err := c.do(ctx, http.MethodPost, "/management/v1/users/"+url.PathEscape(userID)+"/metadata/_search", c.pat, map[string]any{}, &found); err != nil {
 		return "", err
 	}
 	for _, item := range found.Result {

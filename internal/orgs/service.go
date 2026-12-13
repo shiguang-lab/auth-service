@@ -55,6 +55,7 @@ type directoryClient interface {
 	GetUserByEmail(context.Context, string) (zitadel.User, error)
 	SearchUsersByIDs(context.Context, []string) ([]zitadel.User, error)
 	SearchUsers(context.Context, string, int) ([]zitadel.User, error)
+	GetUserMetadata(context.Context, string, string) (string, error)
 }
 
 type sessionResolver interface {
@@ -562,18 +563,48 @@ func (s *Service) BatchGetUsersHandler(response http.ResponseWriter, request *ht
 		s.serverError(response, err)
 		return
 	}
+	avatars := s.loadUserAvatars(request.Context(), users)
 	result := make([]map[string]any, 0, len(users))
-	for _, user := range users {
-		result = append(result, map[string]any{
+	for i, user := range users {
+		item := map[string]any{
 			"id":            user.ID,
 			"loginName":     user.LoginName,
 			"displayName":   user.DisplayName,
 			"email":         user.Email,
 			"emailVerified": user.EmailVerified,
 			"state":         user.State,
-		})
+		}
+		if avatars[i] != "" {
+			item["avatarUrl"] = avatars[i]
+		}
+		result = append(result, item)
 	}
 	writeJSON(response, http.StatusOK, map[string]any{"users": result})
+}
+
+func (s *Service) loadUserAvatars(ctx context.Context, users []zitadel.User) []string {
+	avatars := make([]string, len(users))
+	if len(users) == 0 {
+		return avatars
+	}
+	sem := make(chan struct{}, 10)
+	var wg sync.WaitGroup
+	for i, user := range users {
+		wg.Add(1)
+		go func(idx int, userID string) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			avatarURL, err := s.zitadel.GetUserMetadata(ctx, userID, "avatar_url")
+			if err != nil {
+				s.logger.Warn("load avatar metadata for batch-get", "userID", userID, "error", err)
+				return
+			}
+			avatars[idx] = avatarURL
+		}(i, user.ID)
+	}
+	wg.Wait()
+	return avatars
 }
 
 func (s *Service) ServiceListMembersHandler(response http.ResponseWriter, request *http.Request) {

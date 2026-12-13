@@ -26,6 +26,8 @@ type fakeDirectory struct {
 	organizations  map[string]string
 	authorizations map[string]zitadel.Authorization
 	users          map[string]zitadel.User
+	metadata       map[string]map[string]string
+	metadataErr    error
 	roleCreates    int
 	grantCreates   int
 	nextID         int
@@ -37,6 +39,7 @@ func newFakeDirectory() *fakeDirectory {
 		organizations:  map[string]string{},
 		authorizations: map[string]zitadel.Authorization{},
 		users:          map[string]zitadel.User{},
+		metadata:       map[string]map[string]string{},
 	}
 }
 
@@ -136,6 +139,16 @@ func (f *fakeDirectory) SearchUsersByIDs(_ context.Context, ids []string) ([]zit
 		}
 	}
 	return result, nil
+}
+
+func (f *fakeDirectory) GetUserMetadata(_ context.Context, userID, key string) (string, error) {
+	if f.metadataErr != nil {
+		return "", f.metadataErr
+	}
+	if values, ok := f.metadata[userID]; ok {
+		return values[key], nil
+	}
+	return "", nil
 }
 
 func (f *fakeDirectory) SearchUsers(_ context.Context, query string, limit int) ([]zitadel.User, error) {
@@ -403,6 +416,22 @@ func TestIdentityFacadeRequiresToken(t *testing.T) {
 	})
 	if allowed.Code != http.StatusOK || !strings.Contains(allowed.Body.String(), "U One") {
 		t.Fatalf("batch get users: %d %s", allowed.Code, allowed.Body.String())
+	}
+
+	directory.metadata["u1"] = map[string]string{"avatar_url": "https://static.shiguanglab.com/avatars/u1.png"}
+	withAvatar := doJSON(t, handler, http.MethodPost, "/v1/identity/users/batch-get", "", `{"ids":["u1"]}`, map[string]string{
+		"Authorization": "Bearer " + strings.Repeat("i", 40),
+	})
+	if withAvatar.Code != http.StatusOK || !strings.Contains(withAvatar.Body.String(), `"avatarUrl":"https://static.shiguanglab.com/avatars/u1.png"`) {
+		t.Fatalf("batch get users with avatar: %d %s", withAvatar.Code, withAvatar.Body.String())
+	}
+
+	directory.metadataErr = errors.New("metadata unavailable")
+	fallback := doJSON(t, handler, http.MethodPost, "/v1/identity/users/batch-get", "", `{"ids":["u1"]}`, map[string]string{
+		"Authorization": "Bearer " + strings.Repeat("i", 40),
+	})
+	if fallback.Code != http.StatusOK || !strings.Contains(fallback.Body.String(), "U One") {
+		t.Fatalf("batch get users should ignore metadata failure: %d %s", fallback.Code, fallback.Body.String())
 	}
 }
 

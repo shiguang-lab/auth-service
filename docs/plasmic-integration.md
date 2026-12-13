@@ -1,6 +1,6 @@
 # Plasmic unified identity
 
-The product uses `studio.plasmic.shiguanglab.com` and `canvas.plasmic.shiguanglab.com`.
+The product uses `plasmic-studio.shiguanglab.com` and `plasmic-canvas.shiguanglab.com`.
 Add both to `ALLOWED_RETURN_ORIGINS` and grant `plasmic:access` through IAM policy.
 The gateway authorizes the product with audience `plasmic-api`; Studio validates
 RS256 `sg-identity+jwt` assertions and references users by `sub` in business tables.
@@ -8,7 +8,7 @@ RS256 `sg-identity+jwt` assertions and references users by `sub` in business tab
 Register `plasmicapp` with the exact redirect URI
 `https://shiguanglab.com/auth/apps/plasmicapp/callback`, scopes
 `web:session offline_access`, audience `plasmicapp`, webAppUrl
-`https://studio.plasmic.shiguanglab.com/`, and entitlement `plasmic:access`.
+`https://plasmic-studio.shiguanglab.com/`, and entitlement `plasmic:access`.
 Set `sessionPolicy` to `{"type":"device","idleTimeoutSeconds":2592000}`.
 Only this registration enables the device policy; other client registrations and
 the global browser TTLs remain unchanged. New consent creates an independent
@@ -21,7 +21,8 @@ without deleting the browser's upstream SSO session.
 The private identity API uses the service `IDENTITY_API_TOKEN` bearer credential:
 
 - POST `/v1/identity/users/batch-get`: `{ids: string[]}`, max 200; returns canonical
-  `id`, `loginName`, `displayName`, `email`, `emailVerified` and `state`.
+  `id`, `loginName`, `displayName`, `email`, `emailVerified`, `state`, and optional
+  `avatarUrl`.
 - POST `/v1/identity/users/by-email`: `{email: string}`; returns `{user: {id}}` only for
   an exact verified active primary email, otherwise `{user: null}`. This resolves
   business invitations and never performs product sign-in.

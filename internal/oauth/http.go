@@ -363,6 +363,44 @@ func (h *Handler) respondTokenFailure(response http.ResponseWriter, err error) {
 	writeOAuthError(response, http.StatusServiceUnavailable, "temporarily_unavailable")
 }
 
+// PasswordLogin handles POST /oauth/login/password for first-party native clients.
+func (h *Handler) PasswordLogin(response http.ResponseWriter, request *http.Request) {
+	setNoStore(response)
+	if err := request.ParseForm(); err != nil {
+		writeOAuthError(response, http.StatusBadRequest, "invalid_request")
+		return
+	}
+	tokens, err := h.service.ExchangePassword(
+		request.Context(),
+		oauthClientKey(request),
+		request.PostForm.Get("client_id"),
+		request.PostForm.Get("username"),
+		request.PostForm.Get("password"),
+		request.PostForm.Get("scope"),
+	)
+	if err != nil {
+		switch {
+		case errors.Is(err, ErrTooManyRequests):
+			writeOAuthError(response, http.StatusTooManyRequests, "too_many_requests")
+		case errors.Is(err, ErrMissingScope):
+			writeOAuthError(response, http.StatusForbidden, "access_denied")
+		default:
+			h.respondTokenFailure(response, err)
+		}
+		return
+	}
+	writeTokenResponse(response, tokens)
+}
+
+func oauthClientKey(request *http.Request) string {
+	if forwarded := strings.TrimSpace(request.Header.Get("X-Forwarded-For")); forwarded != "" {
+		if first, _, _ := strings.Cut(forwarded, ","); strings.TrimSpace(first) != "" {
+			return strings.TrimSpace(first)
+		}
+	}
+	return request.RemoteAddr
+}
+
 func writeTokenResponse(response http.ResponseWriter, tokens TokenResponse) {
 	payload := map[string]any{
 		"access_token": tokens.AccessToken,

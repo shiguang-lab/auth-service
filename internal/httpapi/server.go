@@ -149,6 +149,7 @@ func (s *Server) Handler() http.Handler {
 		router.Post("/oauth/web-session-ticket", s.oauth.WebSessionTicket)
 		router.Get("/oauth/web-session", s.oauth.WebSession)
 		router.Post("/oauth/token", s.oauth.Token)
+		router.Post("/oauth/login/password", s.oauth.PasswordLogin)
 		router.Get("/oauth/userinfo", s.oauth.UserInfo)
 		router.Post("/oauth/revoke", s.oauth.Revoke)
 	}

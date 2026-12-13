@@ -251,6 +251,9 @@ func main() {
 		if directory != nil {
 			oauthService.WithDeviceDirectory(directory)
 		}
+		if login != nil {
+			oauthService.WithPasswordAuthenticator(login)
+		}
 		decision.WithDeviceSessions(oauthService)
 		if login != nil {
 			login.WithDeviceSessions(oauthService)

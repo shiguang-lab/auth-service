@@ -28,6 +28,7 @@ var (
 	ErrAuthorizationPending = errors.New("authorization_pending")
 	ErrAccessDenied         = errors.New("access_denied")
 	ErrExpiredToken         = errors.New("expired_token")
+	ErrTooManyRequests      = errors.New("too_many_requests")
 )
 
 const (
@@ -87,8 +88,13 @@ type ServiceOptions struct {
 	DefaultEntitlements []string
 }
 
+type PasswordAuthenticator interface {
+	AuthenticatePassword(ctx context.Context, clientKey, loginName, password string) (session.Session, string, error)
+}
+
 type Service struct {
 	deviceDirectory      deviceDirectory
+	passwordAuth         PasswordAuthenticator
 	registry             *Registry
 	store                Store
 	sessions             session.Store
@@ -569,6 +575,11 @@ func (s *Service) ExchangeCode(ctx context.Context, code, clientID, redirectURI,
 	})
 }
 
+func (s *Service) WithPasswordAuthenticator(auth PasswordAuthenticator) *Service {
+	s.passwordAuth = auth
+	return s
+}
+
 // Refresh rotates a refresh token and returns a fresh token pair.
 func (s *Service) Refresh(ctx context.Context, refreshToken, clientID string, userActivity bool) (TokenResponse, error) {
 	policy, ok := s.registry.Client(clientID)
@@ -620,6 +631,49 @@ func (s *Service) Refresh(ctx context.Context, refreshToken, clientID string, us
 		DisplayName:     value.DisplayName, OrganizationID: value.OrganizationID,
 		Roles: mergeRoles(value.PlatformRoles, value.Roles), Entitlements: value.Entitlements,
 		Scope: stored.Scope, FamilyID: stored.FamilyID, Generation: stored.Generation,
+	})
+}
+
+// ExchangePassword authenticates a user directly with username/password for a
+// registered native OAuth client and mints an OAuth token pair.
+func (s *Service) ExchangePassword(ctx context.Context, clientKey, clientID, username, password, rawScope string) (TokenResponse, error) {
+	policy, ok := s.registry.Client(clientID)
+	if !ok {
+		return TokenResponse{}, ErrInvalidClient
+	}
+	scopes := normaliseScope(rawScope)
+	if len(scopes) == 0 {
+		scopes = append([]string(nil), policy.Scopes...)
+	}
+	if !subsetOf(scopes, policy.Scopes) {
+		return TokenResponse{}, ErrInvalidGrant
+	}
+	if s.passwordAuth == nil {
+		return TokenResponse{}, ErrInvalidGrant
+	}
+	value, credential, err := s.passwordAuth.AuthenticatePassword(ctx, clientKey, username, password)
+	if err != nil {
+		switch err.Error() {
+		case "try_again_later":
+			return TokenResponse{}, ErrTooManyRequests
+		case "invalid_credentials":
+			return TokenResponse{}, ErrInvalidGrant
+		default:
+			return TokenResponse{}, err
+		}
+	}
+	if !containsAll(value.Entitlements, s.requiredFor(policy)) {
+		return TokenResponse{}, ErrMissingScope
+	}
+	return s.issueForSession(ctx, policy, claimSet{
+		Subject:           value.Subject,
+		SessionID:         value.AssertionSessionID,
+		SessionCredential: credential,
+		DisplayName:       value.DisplayName,
+		OrganizationID:    value.OrganizationID,
+		Roles:             mergeRoles(value.PlatformRoles, value.Roles),
+		Entitlements:      value.Entitlements,
+		Scope:             scopes,
 	})
 }
 
